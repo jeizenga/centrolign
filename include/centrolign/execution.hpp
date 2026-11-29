@@ -126,6 +126,7 @@ public:
     virtual void execute(const std::function<void(const ProgressiveStep&)>& do_subproblem);
     
     // get the subproblem corresponding to one input sequence
+    Subproblem& leaf_subproblem(const std::string& name);
     const Subproblem& leaf_subproblem(const std::string& name) const;
     
     // get the last subproblem, which contains the full alignment after execution
@@ -201,8 +202,11 @@ public:
     
 private:
     
-    // emit a subproblem GFA
-    void emit_subproblem(const Subproblem& subproblem);
+    // emit a subproblem GFA and its alignment
+    void emit_subproblem(const ProgressiveStep& step);
+    
+    // the file for a subproblem's alignment, next to its GFA
+    std::string subproblem_alignment_file_name(const Subproblem& subproblem) const;
     
     // name for file to map file names to sample sets
     std::string subproblem_info_file_name() const;

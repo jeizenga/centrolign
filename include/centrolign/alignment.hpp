@@ -224,6 +224,13 @@ std::vector<Alignment> induced_cyclic_pairwise_alignment(const BaseGraph& graph,
 
 void output_maf(std::ostream& out, const std::vector<Alignment>& blocks, const BaseGraph& graph, uint64_t path_id1, uint64_t path_id2);
 
+// write an alignment between two graphs as runs of consecutive steps along their paths, which (unlike
+// node IDs) are preserved when the graphs are rebuilt
+void write_path_alignment(std::ostream& out, const Alignment& alignment,
+                          const BaseGraph& graph1, const BaseGraph& graph2);
+// read an alignment from write_path_alignment, translating it into the node IDs of the graphs
+Alignment read_path_alignment(std::istream& in, const BaseGraph& graph1, const BaseGraph& graph2);
+
 template<int NumPW>
 int64_t rescore(const Alignment& aln, const BaseGraph& graph1, const BaseGraph& graph2,
                 const AlignmentParameters<NumPW>& params, bool wfa_style);
@@ -847,8 +854,8 @@ Alignment po_poa_internal(const Graph& graph1, const Graph& graph2,
     
     // the DP matrix, with an extra final row/column that acts as boundary conditions
     // note: a single allocation avoids mapping and faulting in each row separately
-    const size_t end1 = graph1.node_size();
-    const size_t end2 = graph2.node_size();
+    size_t end1 = graph1.node_size();
+    size_t end2 = graph2.node_size();
     cell_t<NumPW> init_cell;
     if (!Maximize) {
         // reset initial state to +infinity
@@ -2349,22 +2356,14 @@ Alignment ends_anchored_deletion_alignment(const Graph& short_graph, const Graph
                                            double flank_ratio, uint64_t max_cells,
                                            EndsAnchoredInfo& info) {
 
-    // the DP is in the same style as PO-POA, with the short graph as graph1 and the long graph as graph2,
-    // except that the long graph is restricted to a head (within distance K of the sources) and tail (within
-    // distance K of the sinks). deletions within the head and within the tail are handled by the usual DP.
-    // the head's exits (nodes with an edge out of the head) are joined to the tail's entries (nodes with an
-    // edge into the tail) by deletions along the shortest path between them. any deletion from h in the head
-    // to t in the tail follows its shortest path, which stays in the head until its first exit e and stays in
-    // the tail after its last entry f, so its length is d_head(h, e) + d(e, f) + d_tail(f, t).
-    //
-    // any alignment in which every aligned (non-gap) pair is within the first K - 1 or last K - 1 nodes of
-    // its path through the long graph is dominated by an alignment that this DP considers. any other alignment
-    // has an aligned pair with >= K path nodes on each side, so it must include two separate groups of
-    // deletions, which lets us bound its score from above. if the DP's optimum beats this bound, it is optimal.
-
+    // PO-POA with an inferred long deletion after filling out a limited matrix on each end of the long graph
+    // the final deletion is taken from the deletion states of the DP in the nodes a cut identified with BFS
+    // along a shortest path, which is measured with a basic DP shortest path algorithm for DAGs
+    
     static const bool debug = false;
 
     info = EndsAnchoredInfo();
+    Alignment alignment;
 
     static const uint64_t inf_dist = std::numeric_limits<uint64_t>::max();
     static const IntDP mininf = cell_t<NumPW>::mininf;
@@ -2382,7 +2381,7 @@ Alignment ends_anchored_deletion_alignment(const Graph& short_graph, const Graph
     };
 
     // the min and max number of nodes on source-to-sink paths of the short graph
-    const size_t end_short = short_graph.node_size();
+    size_t end_short = short_graph.node_size();
     int64_t min_short = -1, max_short = -1;
     {
         std::vector<int64_t> min_len(end_short, std::numeric_limits<int64_t>::max()), max_len(end_short, -1);
@@ -2406,14 +2405,15 @@ Alignment ends_anchored_deletion_alignment(const Graph& short_graph, const Graph
             }
         }
     }
+    // escape if the short graph has no source-to-sink path
     if (max_short == -1) {
         info.status = EndsAnchoredInfo::Empty;
-        return Alignment();
+        return alignment;
     }
 
     // the shortest distances (in edges) from the long graph's sources and to its sinks, which also
     // identify the nodes that are on a source-to-sink path
-    const size_t end_long = long_graph.node_size();
+    size_t end_long = long_graph.node_size();
     auto order_long = topological_order(long_graph);
     std::vector<uint64_t> dist_source(end_long, inf_dist), dist_sink(end_long, inf_dist);
     for (auto node_id : sources_long) {
@@ -2447,9 +2447,10 @@ Alignment ends_anchored_deletion_alignment(const Graph& short_graph, const Graph
             min_long = (min_long == -1 ? dist_source[node_id] + 1 : std::min<int64_t>(min_long, dist_source[node_id] + 1));
         }
     }
+    // escape if the long graph has no source-to-sink path
     if (min_long == -1) {
         info.status = EndsAnchoredInfo::Empty;
-        return Alignment();
+        return alignment;
     }
 
     // choose the flank so that a deletion at least as long as the flank is penalized by the last component
@@ -2462,15 +2463,16 @@ Alignment ends_anchored_deletion_alignment(const Graph& short_graph, const Graph
             crossover = std::max<int64_t>(crossover, (diff_open + diff_extend - 1) / diff_extend);
         }
     }
-    const int64_t flank = std::max<int64_t>(std::ceil(flank_ratio * max_short), max_short + crossover);
+    int64_t flank = std::max<int64_t>(std::ceil(flank_ratio * max_short), max_short + crossover);
     info.flank_length = flank;
 
+    // escape if the long graph's shortest path is too short for the head and tail to be disjoint.
     // a node in both the head and tail would be on a source-to-sink path with <= 2K + 1 nodes, so this
     // guarantees that they are disjoint and that every path from the head to the tail passes through
     // a node at distance K + 1 from the sources (the bound on excluded alignments also relies on this)
     if (min_long < 2 * flank + 2) {
         info.status = EndsAnchoredInfo::Overlapping;
-        return Alignment();
+        return alignment;
     }
 
     std::vector<uint64_t> pos(end_long);
@@ -2488,14 +2490,14 @@ Alignment ends_anchored_deletion_alignment(const Graph& short_graph, const Graph
             col_node.push_back(node_id);
         }
     }
-    const size_t tail_begin = col_node.size();
+    size_t tail_begin = col_node.size();
     for (auto node_id : order_long) {
         if (on_path(node_id) && dist_sink[node_id] <= flank) {
             node_col[node_id] = col_node.size();
             col_node.push_back(node_id);
         }
     }
-    const size_t num_cols = col_node.size();
+    size_t num_cols = col_node.size();
 
     // the head's exits and the tail's entries, as columns
     std::vector<size_t> exits, entries;
@@ -2518,10 +2520,11 @@ Alignment ends_anchored_deletion_alignment(const Graph& short_graph, const Graph
     info.num_exits = exits.size();
     info.num_entries = entries.size();
 
+    // escape if the DP matrix or the table of joins between exits and entries would exceed the cell budget
     info.num_cells = (end_short + 1) * num_cols;
     if (info.num_cells > max_cells || (end_short + 1) * exits.size() * entries.size() > max_cells) {
         info.status = EndsAnchoredInfo::TooLarge;
-        return Alignment();
+        return alignment;
     }
 
     // the range of topological positions that paths between the exits and entries can occupy
@@ -2744,9 +2747,10 @@ Alignment ends_anchored_deletion_alignment(const Graph& short_graph, const Graph
             }
         }
     }
+    // escape if no pair of sinks in the short graph and the tail has a finite score
     if (tb_row == -1 || dp[tb_row][tb_col].M <= mininf) {
         info.status = EndsAnchoredInfo::Empty;
-        return Alignment();
+        return alignment;
     }
     info.score = dp[tb_row][tb_col].M;
 
@@ -2761,6 +2765,15 @@ Alignment ends_anchored_deletion_alignment(const Graph& short_graph, const Graph
         int64_t bound = int64_t(params.match) * j - gap_penalty(side_del) - gap_penalty(total_del - side_del) - gap_penalty(min_short - j);
         info.excluded_bound = std::max(info.excluded_bound, bound);
     }
+    // the alignments split into two groups:
+    // - every aligned (non-gap) pair is within the first K - 1 or last K - 1 nodes of its path through the
+    //   long graph. these are dominated by an alignment the DP considers. any deletion from h in the head to t
+    //   in the tail can follow a shortest path, which stays in the head until its first exit e and stays in the
+    //   tail after its last entry f, so its length is d_head(h, e) + d(e, f) + d_tail(f, t), which the DP covers
+    //   with the deletion states in the head and tail and the joins between the exits and entries
+    // - some aligned pair has >= K path nodes on each side. this requires two separate groups of deletions
+    //   in the long graph, and the bound above limits the score of every such alignment
+    // so, if the DP's optimum is at least the bound, it is optimal among all alignments
     info.status = info.score >= info.excluded_bound ? EndsAnchoredInfo::Certified : EndsAnchoredInfo::Uncertified;
 
     if (debug) {
@@ -2774,7 +2787,6 @@ Alignment ends_anchored_deletion_alignment(const Graph& short_graph, const Graph
     }
 
     // do traceback
-    Alignment alignment;
     int tb_comp = 0; // positive numbers for insertions, negative for deletions
     while (tb_row != end_short || tb_col != 0) {
 

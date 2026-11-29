@@ -1,6 +1,7 @@
 #include "centrolign/execution.hpp"
 
 #include <stdexcept>
+#include <cstdio>
 
 #include "centrolign/logging.hpp"
 #include "centrolign/gfa.hpp"
@@ -80,44 +81,23 @@ void Execution::init(std::vector<std::pair<std::string, std::string>>&& names_an
         }
     }
     
-    std::atomic<size_t> next_idx(0);
-    
     // parallelizable init of subproblems in a loop
-    auto init_subproblems = [&]() {
-        while (true) {
-            size_t idx = next_idx++;
-            if (idx >= leaves.size()) {
-                break;
-            }
-            uint64_t node_id = leaves[idx];
-            
-            const auto& name = tree.label(node_id);
-            const auto& sequence = sequences[name_to_idx[name]].second;
-            
-            auto& subproblem = subproblems[node_id];
-            
-            BaseGraph graph = make_base_graph(name, sequence);
-            auto tableau = add_sentinels(graph, 5, 6);
-            subproblem.graph = CompressibleGraph(std::move(graph), tableau);
-            if (node_id != tree.get_root()) {
-                subproblem.graph.compress();
-            }
-            subproblem.name = name;
+    parallel_for(leaves.size(), threads, [&](uint64_t idx) {
+        uint64_t node_id = leaves[idx];
+        
+        const auto& name = tree.label(node_id);
+        const auto& sequence = sequences[name_to_idx[name]].second;
+        
+        auto& subproblem = subproblems[node_id];
+        
+        BaseGraph graph = make_base_graph(name, sequence);
+        auto tableau = add_sentinels(graph, 5, 6);
+        subproblem.graph = CompressibleGraph(std::move(graph), tableau);
+        if (node_id != tree.get_root()) {
+            subproblem.graph.compress();
         }
-    };
-    
-    // dispatch worker threads
-    std::vector<std::thread> workers;
-    for (size_t t = 0; t + 1 < threads; ++t) {
-        workers.emplace_back(init_subproblems);
-    }
-    // do work in main thread
-    init_subproblems();
-    
-    // barrier sync
-    for (auto& worker : workers) {
-        worker.join();
-    }
+        subproblem.name = name;
+    });
     
     log_memory_usage(logging::Debug);
 }
@@ -200,6 +180,10 @@ Subproblem& Execution::final_subproblem() {
 
 const Subproblem& Execution::final_subproblem() const {
     return subproblems[tree.get_root()];
+}
+
+Subproblem& Execution::leaf_subproblem(const std::string& name) {
+    return subproblems[tree.get_id(name)];
 }
 
 const Subproblem& Execution::leaf_subproblem(const std::string& name) const {
@@ -290,6 +274,20 @@ MainExecution::MainExecution() : Execution(false) {
 
 void MainExecution::restart(bool preserve_leaves) {
     
+    // a subproblem's alignment is only kept in memory if we preserve subproblems, and it can only be translated
+    // onto its children's graphs if they are leaves, since the internal subproblems below a loaded one aren't loaded
+    auto restores_alignment = [&](uint64_t node_id) {
+        if (!preserve_subproblems) {
+            return false;
+        }
+        for (auto child_id : tree.get_children(node_id)) {
+            if (!tree.is_leaf(child_id)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    
     // identify the subproblems to load in serial, since the traversal depends on which descendents
     // are already accounted for
     int num_pruned = 0;
@@ -308,7 +306,8 @@ void MainExecution::restart(bool preserve_leaves) {
         
         ifstream gfa_in(file_name, ios::ate);
         
-        if (gfa_in) {
+        // if we need the alignment, it must also be saved (which runs from older versions didn't do)
+        if (gfa_in && (!restores_alignment(node_id) || ifstream(subproblem_alignment_file_name(subproblems[node_id])))) {
             // we have the results of this alignment problem saved
             to_load.emplace_back(node_id, file_name, size_t(gfa_in.tellg()));
             
@@ -319,9 +318,8 @@ void MainExecution::restart(bool preserve_leaves) {
                 auto& top = stack.back();
                 if (top.second == tree.get_children(top.first).size()) {
                     get_scheduler()->mark_complete(top.first);
-                    if (top.first != node_id &&
-                        !(preserve_leaves && tree.is_leaf(top.first)) &&
-                        !(preserve_subproblems && !tree.is_leaf(top.first))) {
+                    if (top.first != node_id && !preserve_subproblems &&
+                        !(preserve_leaves && tree.is_leaf(top.first))) {
                         // clear out descendents
                         CompressibleGraph dummy = std::move(subproblems[top.first].graph);
                     }
@@ -341,46 +339,39 @@ void MainExecution::restart(bool preserve_leaves) {
     });
     
     // load the subproblems in parallel
-    std::atomic<size_t> next_idx(0);
-    auto load_subproblems = [&]() {
-        while (true) {
-            size_t i = next_idx++;
-            if (i >= to_load.size()) {
-                break;
-            }
-            
-            uint64_t node_id = std::get<0>(to_load[i]);
-            const auto& file_name = std::get<1>(to_load[i]);
-            
-            logging::log(logging::Debug, "Loading previously completed subproblem " + file_name);
-            
-            ifstream gfa_in(file_name);
-            if (!gfa_in) {
-                throw std::runtime_error("Failed to open subproblem file " + file_name);
-            }
-            
-            auto& subproblem = subproblems[node_id];
-            
-            BaseGraph graph = read_gfa(gfa_in);
-            auto tableau = add_sentinels(graph, 5, 6);
-            subproblem.graph = CompressibleGraph(std::move(graph), tableau);
-            if (node_id != tree.get_root()) {
-                subproblem.graph.compress();
-            }
-            // FIXME: we dont' save the subproblems alignments, but for now that's not a problem
-            //subproblem.alignment = ?
-            log_memory_usage(logging::Debug);
+    parallel_for(to_load.size(), threads, [&](uint64_t i) {
+        uint64_t node_id = std::get<0>(to_load[i]);
+        const auto& file_name = std::get<1>(to_load[i]);
+        
+        logging::log(logging::Debug, "Loading previously completed subproblem " + file_name);
+        
+        ifstream gfa_in(file_name);
+        if (!gfa_in) {
+            throw std::runtime_error("Failed to open subproblem file " + file_name);
         }
-    };
-    
-    std::vector<std::thread> workers;
-    for (uint64_t t = 1; t < std::min<uint64_t>(threads, to_load.size()); ++t) {
-        workers.emplace_back(load_subproblems);
-    }
-    load_subproblems();
-    for (auto& worker : workers) {
-        worker.join();
-    }
+        
+        auto& subproblem = subproblems[node_id];
+        
+        BaseGraph graph = read_gfa(gfa_in);
+        auto tableau = add_sentinels(graph, 5, 6);
+        subproblem.graph = CompressibleGraph(std::move(graph), tableau);
+        if (node_id != tree.get_root()) {
+            subproblem.graph.compress();
+        }
+        
+        if (restores_alignment(node_id)) {
+            auto aln_file_name = subproblem_alignment_file_name(subproblem);
+            ifstream aln_in(aln_file_name);
+            if (!aln_in) {
+                throw std::runtime_error("Failed to open subproblem alignment file " + aln_file_name);
+            }
+            // each child has only this parent, so no other thread is accessing it
+            const auto& children = tree.get_children(node_id);
+            subproblem.alignment = read_path_alignment(aln_in, subproblems[children.front()].graph.get_base_graph(),
+                                                       subproblems[children.back()].graph.get_base_graph());
+        }
+        log_memory_usage(logging::Debug);
+    });
     
     logging::log(logging::Basic, "Loaded results for " + std::to_string(to_load.size()) + " subproblem(s) from previously completed run and pruned " + std::to_string(num_pruned) + " of their children as unnecessary.");
 }
@@ -405,20 +396,46 @@ std::string MainExecution::subproblem_file_name(const Subproblem& subproblem) co
     return subproblems_prefix + "_" + to_hex(subproblem_hash(subproblem)) + ".gfa";
 }
 
+std::string MainExecution::subproblem_alignment_file_name(const Subproblem& subproblem) const {
+    return subproblems_prefix + "_" + to_hex(subproblem_hash(subproblem)) + ".aln";
+}
+
 std::string MainExecution::subproblem_info_file_name() const {
     return subproblems_prefix + "_info.txt";
 }
 
-void MainExecution::emit_subproblem(const Subproblem& subproblem) {
+// write to a temporary file and then rename it, so that a file with the final name is always complete
+static void write_file_atomically(const std::string& file_name, const std::function<void(std::ostream&)>& write) {
     
+    auto temp_file_name = file_name + ".tmp";
+    ofstream out(temp_file_name);
+    if (!out) {
+        throw std::runtime_error("Failed to write to file " + temp_file_name);
+    }
+    write(out);
+    out.close();
+    if (!out) {
+        throw std::runtime_error("Failed to write to file " + temp_file_name);
+    }
+    if (std::rename(temp_file_name.c_str(), file_name.c_str()) != 0) {
+        throw std::runtime_error("Failed to rename file " + temp_file_name + " to " + file_name);
+    }
+}
+
+void MainExecution::emit_subproblem(const ProgressiveStep& step) {
+    
+    const auto& subproblem = *step.parent;
     auto gfa_file_name = subproblem_file_name(subproblem);
     auto info_file_name = subproblem_info_file_name();
     
-    ofstream gfa_out(gfa_file_name);
-    if (!gfa_out) {
-        throw std::runtime_error("Failed to write to subproblem file " + gfa_file_name);
-    }
-    write_gfa(subproblem.graph.get_base_graph(), subproblem.graph.get_tableau(), gfa_out);
+    // the alignment goes first, so that the subproblem is only treated as complete once both are written
+    write_file_atomically(subproblem_alignment_file_name(subproblem), [&](std::ostream& out) {
+        write_path_alignment(out, subproblem.alignment, step.child1->graph.get_base_graph(),
+                             step.child2->graph.get_base_graph());
+    });
+    write_file_atomically(gfa_file_name, [&](std::ostream& out) {
+        write_gfa(subproblem.graph.get_base_graph(), subproblem.graph.get_tableau(), out);
+    });
     
     auto sequences = leaf_descendents(subproblem);
     sort(sequences.begin(), sequences.end());
@@ -446,7 +463,7 @@ void MainExecution::execute(const std::function<void(const ProgressiveStep&)>& d
         do_subproblem(next_step);
 
         if (!this->subproblems_prefix.empty()) {
-            this->emit_subproblem(*next_step.parent);
+            this->emit_subproblem(next_step);
         }
         
         if (!this->subalignments_filepath.empty()) {

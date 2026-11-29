@@ -918,10 +918,131 @@ void output_maf(std::ostream& out, const std::vector<Alignment>& blocks,
         }
         out << '\n';
     }
-    
-    
+
+
 }
 
+void write_path_alignment(std::ostream& out, const Alignment& alignment,
+                          const BaseGraph& graph1, const BaseGraph& graph2) {
 
+    // the first occurrence of each node on a path, as (path ID, step)
+    auto first_steps = [](const BaseGraph& graph) {
+        std::vector<std::pair<uint64_t, size_t>> steps(graph.node_size(), std::pair<uint64_t, size_t>(-1, -1));
+        for (uint64_t path_id = 0; path_id < graph.path_size(); ++path_id) {
+            const auto& path = graph.path(path_id);
+            for (size_t i = 0; i < path.size(); ++i) {
+                if (steps[path[i]].first == -1) {
+                    steps[path[i]] = std::make_pair(path_id, i);
+                }
+            }
+        }
+        return steps;
+    };
+
+    auto steps1 = first_steps(graph1);
+    auto steps2 = first_steps(graph2);
+
+    // the (path ID, step) where the current run starts on each side, with a path ID of -1 for a gap
+    std::pair<uint64_t, size_t> run1, run2;
+    size_t length = 0;
+
+    // does this node extend the current run on one side?
+    auto continues = [&](const BaseGraph& graph, const std::pair<uint64_t, size_t>& run, uint64_t node_id) {
+        if (run.first == -1 || node_id == AlignedPair::gap) {
+            return run.first == -1 && node_id == AlignedPair::gap;
+        }
+        const auto& path = graph.path(run.first);
+        return run.second + length < path.size() && path[run.second + length] == node_id;
+    };
+
+    // the start of a new run on one side
+    auto run_start = [](const std::vector<std::pair<uint64_t, size_t>>& steps, uint64_t node_id) {
+        if (node_id == AlignedPair::gap) {
+            return std::pair<uint64_t, size_t>(-1, -1);
+        }
+        if (steps[node_id].first == -1) {
+            throw std::runtime_error("Cannot write alignment of node " + std::to_string(node_id) + ", which is not on a path");
+        }
+        return steps[node_id];
+    };
+
+    auto write_side = [&](const BaseGraph& graph, const std::pair<uint64_t, size_t>& run) {
+        if (run.first == -1) {
+            out << "-\t-";
+        }
+        else {
+            out << graph.path_name(run.first) << '\t' << run.second;
+        }
+    };
+
+    auto write_run = [&]() {
+        write_side(graph1, run1);
+        out << '\t';
+        write_side(graph2, run2);
+        out << '\t' << length << '\n';
+    };
+
+    out << "#path1\tstep1\tpath2\tstep2\tlength\n";
+    for (const auto& aln_pair : alignment) {
+        if (length == 0 || !continues(graph1, run1, aln_pair.node_id1) || !continues(graph2, run2, aln_pair.node_id2)) {
+            if (length != 0) {
+                write_run();
+            }
+            run1 = run_start(steps1, aln_pair.node_id1);
+            run2 = run_start(steps2, aln_pair.node_id2);
+            length = 0;
+        }
+        ++length;
+    }
+    if (length != 0) {
+        write_run();
+    }
+}
+
+Alignment read_path_alignment(std::istream& in, const BaseGraph& graph1, const BaseGraph& graph2) {
+
+    // the path and starting step of one side of a run, or null for a gap
+    auto parse_side = [](const BaseGraph& graph, const std::string& path_name, const std::string& step_token,
+                         size_t length, size_t& step) -> const std::vector<uint64_t>* {
+        if (path_name == "-") {
+            return nullptr;
+        }
+        if (!graph.has_path(path_name)) {
+            throw std::runtime_error("Alignment refers to path " + path_name + ", which is not in the graph");
+        }
+        const auto& path = graph.path(graph.path_id(path_name));
+        step = parse_int(step_token);
+        if (step + length > path.size()) {
+            throw std::runtime_error("Alignment extends past the end of path " + path_name);
+        }
+        return &path;
+    };
+
+    Alignment alignment;
+
+    std::string line;
+    while (getline(in, line)) {
+        if (line.empty() || line.front() == '#') {
+            continue;
+        }
+        auto tokens = tokenize(line);
+        if (tokens.size() != 5) {
+            throw std::runtime_error("Malformed line in alignment: " + line);
+        }
+        size_t length = parse_int(tokens[4]);
+        size_t step1 = 0, step2 = 0;
+        const auto path1 = parse_side(graph1, tokens[0], tokens[1], length, step1);
+        const auto path2 = parse_side(graph2, tokens[2], tokens[3], length, step2);
+        if (!path1 && !path2) {
+            throw std::runtime_error("Alignment has gaps on both sides: " + line);
+        }
+        for (size_t i = 0; i < length; ++i) {
+            alignment.emplace_back(path1 ? (*path1)[step1 + i] : AlignedPair::gap,
+                                   path2 ? (*path2)[step2 + i] : AlignedPair::gap);
+        }
+    }
+
+    return alignment;
+}
 
 }

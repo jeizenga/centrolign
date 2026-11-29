@@ -682,6 +682,50 @@ void test_ends_anchored_deletion(const AlignmentParameters<NumPW>& params, Gener
     }
 }
 
+// write an alignment of random runs along the graphs' paths and check that it reads back the same
+template<class Generator>
+void test_path_alignment_io(const BaseGraph& graph1, const BaseGraph& graph2, Generator& gen) {
+    
+    uniform_real_distribution<double> prob_distr(0.0, 1.0);
+    uniform_int_distribution<size_t> length_distr(0, 40);
+    
+    // a cursor that mostly walks along a path, but sometimes jumps to a random node
+    auto next_node = [&](const BaseGraph& graph, uint64_t& path_id, size_t& step) {
+        if (prob_distr(gen) < 0.1) {
+            return uniform_int_distribution<uint64_t>(0, graph.node_size() - 1)(gen);
+        }
+        if (step + 1 >= graph.path(path_id).size() || prob_distr(gen) < 0.1) {
+            path_id = uniform_int_distribution<uint64_t>(0, graph.path_size() - 1)(gen);
+            step = uniform_int_distribution<size_t>(0, graph.path(path_id).size() - 1)(gen);
+        }
+        else {
+            ++step;
+        }
+        return graph.path(path_id)[step];
+    };
+    
+    uint64_t path_id1 = 0, path_id2 = 0;
+    size_t step1 = 0, step2 = 0;
+    Alignment alignment;
+    size_t length = length_distr(gen);
+    for (size_t i = 0; i < length; ++i) {
+        double r = prob_distr(gen);
+        uint64_t node_id1 = r < 0.2 ? AlignedPair::gap : next_node(graph1, path_id1, step1);
+        uint64_t node_id2 = r >= 0.2 && r < 0.4 ? AlignedPair::gap : next_node(graph2, path_id2, step2);
+        alignment.emplace_back(node_id1, node_id2);
+    }
+    
+    stringstream strm;
+    write_path_alignment(strm, alignment, graph1, graph2);
+    auto reread = read_path_alignment(strm, graph1, graph2);
+    if (reread != alignment) {
+        cerr << "failed path alignment I/O test\n";
+        cerr << "written:\n" << strm.str();
+        check_alignment(reread, alignment);
+        exit(1);
+    }
+}
+
 int main(int argc, char* argv[]) {
      
     uint64_t gap = AlignedPair::gap;
@@ -1822,6 +1866,16 @@ int main(int argc, char* argv[]) {
         verify_wfa_po_poa(graph1, graph2, sources1, sources2, sinks1, sinks2, params);
     }
 
+    // tests for writing and reading path alignments
+    for (size_t i = 0; i < 500; ++i) {
+        uniform_int_distribution<int> path_graph_nodes_distr(1, 25);
+        auto graph1 = random_challenge_graph(path_graph_nodes_distr(gen), gen);
+        auto graph2 = random_challenge_graph(path_graph_nodes_distr(gen), gen);
+        add_random_path_cover(graph1, gen);
+        add_random_path_cover(graph2, gen);
+        test_path_alignment_io(graph1, graph2, gen);
+    }
+    
     // tests for induced pairwise alignments
 
     {

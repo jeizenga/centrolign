@@ -299,8 +299,9 @@ int main(int argc, char** argv) {
     if (seq_names.size() == 2 && !force_gfa_output) {
         // output a CIGAR
         const auto& root = core.root_subproblem();
-        const auto& leaf1 = core.leaf_subproblem(seq_names.front());
-        const auto& leaf2 = core.leaf_subproblem(seq_names.back());
+        // non-const so that the leaves are decompressed, which they may not be if we restarted
+        auto& leaf1 = core.leaf_subproblem(seq_names.front());
+        auto& leaf2 = core.leaf_subproblem(seq_names.back());
         cout << explicit_cigar(root.alignment, leaf1.graph.get_base_graph(), leaf2.graph.get_base_graph()) << '\n';
     }
     else {

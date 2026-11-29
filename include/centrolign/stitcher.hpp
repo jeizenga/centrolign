@@ -9,8 +9,6 @@
 #include <stdexcept>
 #include <unordered_map>
 #include <chrono>
-#include <atomic>
-#include <thread>
 
 #include "centrolign/chain_merge.hpp"
 #include "centrolign/alignment.hpp"
@@ -19,6 +17,7 @@
 #include "centrolign/anchorer.hpp"
 #include "centrolign/subgraph_extraction.hpp"
 #include "centrolign/logging.hpp"
+#include "centrolign/utility.hpp"
 #include "centrolign/partition_client.hpp"
 
 namespace centrolign {
@@ -200,57 +199,31 @@ Alignment Stitcher::stitch(const std::vector<std::vector<anchor_t>>& anchor_segm
     logging::log(logging::Debug, "Stitching " + std::to_string(stitch_problems.size()) + " subproblems with " + std::to_string(threads) + " threads.");
     
     // take one problem at a time, since the problem sizes vary widely
-    constexpr size_t batch_size = 1;
-    std::atomic<size_t> next_idx(0);
-    
-    // grab batches of stitch tasks until they are exhausted
-    auto stitch_batches = [&]()  {
-        while (true) {
-            size_t begin = next_idx.fetch_add(batch_size);
-            if (begin >= stitch_problems.size()) {
-                // no more batches left
-                break;
-            }
-            
-            for (size_t i = begin, end = std::min(begin + batch_size, stitch_problems.size()); i < end; ++i) {
-                
-                if (logging_indexes.count(i)) {
-                    logging::log(logging::Debug, "Stitching iteration " + std::to_string(i) + " of " + std::to_string(stitch_problems.size()));
-                }
-                
-                size_t seg_idx, anch_idx;
-                std::tie(seg_idx, anch_idx) = stitch_problems[indexes[i]];
-                auto& stitch_aln = stitch_alns[indexes[i]];
-                if (anch_idx == BETWEEN) {
-                    // align between segments, but only if it's a near perfect deletion
-                    if (instrument) {
-                        std::cerr << "subalign before segment " << seg_idx << '\n';
-                    }
-                    const auto& between_stitch_pair = between_segment_graphs[seg_idx];
-                    subalign(between_stitch_pair.first, between_stitch_pair.second, stitch_aln, true);
-                }
-                else {
-                    // align graph between anchors, possibly with expensive alignments
-                    if (instrument) {
-                        std::cerr << "subalign " << anch_idx << " within segment " << seg_idx << '\n';
-                    }
-                    const auto& stitch_pair = within_segment_graphs[seg_idx][anch_idx];
-                    subalign(stitch_pair.first, stitch_pair.second, stitch_aln, false);
-                }
-            }
+    parallel_for(stitch_problems.size(), threads, [&](uint64_t i) {
+        if (logging_indexes.count(i)) {
+            logging::log(logging::Debug, "Stitching iteration " + std::to_string(i) + " of " + std::to_string(stitch_problems.size()));
         }
-    };
-    
-    // make worker threads
-    std::vector<std::thread> workers;
-    for (size_t t = 0; t + 1 < threads; ++t) {
-        workers.emplace_back(stitch_batches);
-    }
-    // and execute in the main thread
-    stitch_batches();
-    for (auto& worker : workers) {
-        worker.join();
-    }
+        
+        size_t seg_idx, anch_idx;
+        std::tie(seg_idx, anch_idx) = stitch_problems[indexes[i]];
+        auto& stitch_aln = stitch_alns[indexes[i]];
+        if (anch_idx == BETWEEN) {
+            // align between segments, but only if it's a near perfect deletion
+            if (instrument) {
+                std::cerr << "subalign before segment " << seg_idx << '\n';
+            }
+            const auto& between_stitch_pair = between_segment_graphs[seg_idx];
+            subalign(between_stitch_pair.first, between_stitch_pair.second, stitch_aln, true);
+        }
+        else {
+            // align graph between anchors, possibly with expensive alignments
+            if (instrument) {
+                std::cerr << "subalign " << anch_idx << " within segment " << seg_idx << '\n';
+            }
+            const auto& stitch_pair = within_segment_graphs[seg_idx][anch_idx];
+            subalign(stitch_pair.first, stitch_pair.second, stitch_aln, false);
+        }
+    });
     
     Alignment stitched;
     for (size_t i = 0; i < stitch_problems.size(); ++i) {

@@ -9,8 +9,6 @@
 #include <cmath>
 #include <limits>
 #include <functional>
-#include <thread>
-#include <atomic>
 
 #include "centrolign/chain_merge.hpp"
 #include "centrolign/path_merge.hpp"
@@ -121,86 +119,65 @@ std::vector<std::pair<std::string, Alignment>> Core::calibrate_anchor_scores_and
     
     std::vector<double> intrinsic_scales(leaves.size(), std::numeric_limits<double>::lowest());
     
-    std::atomic<size_t> next_idx(0);
-    
-    auto get_intrinsic_scales = [&]() {
-        while (true) {
-            
-            size_t i = next_idx++;
-            if (i >= leaves.size()) {
-                break;
+    parallel_for(leaves.size(), main_execution.threads, [&](uint64_t i) {
+        logging::log(logging::Verbose, "Estimating scale for sequence " + to_string(i + 1) + " of " + to_string(leaves.size()) + ".");
+        
+        auto& subproblem = *leaves[i];
+        auto& leaf_graph = subproblem.graph.get_base_graph();
+        auto& leaf_tableau = subproblem.graph.get_tableau();
+        
+        reassign_sentinels(leaf_graph, leaf_tableau, 5, 6);
+        SentinelTableau dummy_tableau = leaf_tableau;
+        dummy_tableau.src_sentinel = 7;
+        dummy_tableau.snk_sentinel = 8;
+        std::vector<match_set_t> matches = path_match_finder.find_matches(leaf_graph, leaf_graph,
+                                                                          leaf_tableau, dummy_tableau);
+        
+        // subset down to only matches on the main diagonal (retaining count for scoring)
+        std::vector<match_set_t> diagonal_matches;
+        diagonal_matches.reserve(matches.size());
+        for (const auto& match_set : matches) {
+            for (const auto& walk : match_set.walks1) {
+                diagonal_matches.emplace_back();
+                auto& match = diagonal_matches.back();
+                match.walks1.emplace_back(walk);
+                match.walks2.emplace_back(walk);
+                match.count1 = match_set.count1;
+                match.count2 = match_set.count2;
+                match.full_length = match_set.full_length;
             }
-            
-            logging::log(logging::Verbose, "Estimating scale for sequence " + to_string(i + 1) + " of " + to_string(leaves.size()) + ".");
-            
-            auto& subproblem = *leaves[i];
-            auto& leaf_graph = subproblem.graph.get_base_graph();
-            auto& leaf_tableau = subproblem.graph.get_tableau();
-            
-            reassign_sentinels(leaf_graph, leaf_tableau, 5, 6);
-            SentinelTableau dummy_tableau = leaf_tableau;
-            dummy_tableau.src_sentinel = 7;
-            dummy_tableau.snk_sentinel = 8;
-            std::vector<match_set_t> matches = path_match_finder.find_matches(leaf_graph, leaf_graph,
-                                                                              leaf_tableau, dummy_tableau);
-            
-            // subset down to only matches on the main diagonal (retaining count for scoring)
-            std::vector<match_set_t> diagonal_matches;
-            diagonal_matches.reserve(matches.size());
-            for (const auto& match_set : matches) {
-                for (const auto& walk : match_set.walks1) {
-                    diagonal_matches.emplace_back();
-                    auto& match = diagonal_matches.back();
-                    match.walks1.emplace_back(walk);
-                    match.walks2.emplace_back(walk);
-                    match.count1 = match_set.count1;
-                    match.count2 = match_set.count2;
-                    match.full_length = match_set.full_length;
-                }
-            }
-            
-            ChainMerge chain_merge(leaf_graph, leaf_tableau);
-            
-            // compute the chain and scale
-            std::vector<anchor_t> chain;
-            bool restrain_memory = restrain_chaining_memory(1, 1, std::min<size_t>(main_execution.threads, leaves.size()));
-            double scale = anchorer.estimate_score_scale(diagonal_matches, leaf_graph, leaf_graph,
-                                                         leaf_tableau, leaf_tableau,
-                                                         chain_merge, chain_merge, 1, restrain_memory, &chain);
-            
-            {
-                // clear the diagonal restricted matches out, we don't need them anymore
-                auto dummy = std::move(diagonal_matches);
-            }
-            
-            intrinsic_scales[i] = scale;
-            
-            logging::log(logging::Debug, "Compute intrinsic scale of " + std::to_string(scale) + " for sequence " + subproblem.name);
-            
-            if (cyclize_tandem_duplications && !restarted_bond_alignments.get()) {
-                // save the results to use in cyclizing
-                match_query_memo[i].first = std::move(matches);
-                match_query_memo[i].second = std::move(chain);
-            }
-            else {
-                // we're done with this leaf until the main execution
-                subproblem.graph.compress();
-            }
-            
-            log_memory_usage(logging::Debug);
         }
-    };
-    
-    // execute in worker and main threads
-    std::vector<std::thread> workers;
-    for (size_t t = 0; t + 1 < main_execution.threads; ++t) {
-        workers.emplace_back(get_intrinsic_scales);
-    }
-    get_intrinsic_scales();
-    // barrier sync
-    for (auto& worker : workers) {
-        worker.join();
-    }
+        
+        ChainMerge chain_merge(leaf_graph, leaf_tableau);
+        
+        // compute the chain and scale
+        std::vector<anchor_t> chain;
+        bool restrain_memory = restrain_chaining_memory(1, 1, std::min<size_t>(main_execution.threads, leaves.size()));
+        double scale = anchorer.estimate_score_scale(diagonal_matches, leaf_graph, leaf_graph,
+                                                     leaf_tableau, leaf_tableau,
+                                                     chain_merge, chain_merge, 1, restrain_memory, &chain);
+        
+        {
+            // clear the diagonal restricted matches out, we don't need them anymore
+            auto dummy = std::move(diagonal_matches);
+        }
+        
+        intrinsic_scales[i] = scale;
+        
+        logging::log(logging::Debug, "Compute intrinsic scale of " + std::to_string(scale) + " for sequence " + subproblem.name);
+        
+        if (cyclize_tandem_duplications && !restarted_bond_alignments.get()) {
+            // save the results to use in cyclizing
+            match_query_memo[i].first = std::move(matches);
+            match_query_memo[i].second = std::move(chain);
+        }
+        else {
+            // we're done with this leaf until the main execution
+            subproblem.graph.compress();
+        }
+        
+        log_memory_usage(logging::Debug);
+    });
     
     if (!skip_calibration) {
         double mean = 0.0;
@@ -224,132 +201,112 @@ std::vector<std::pair<std::string, Alignment>> Core::calibrate_anchor_scores_and
     if (cyclize_tandem_duplications && !restarted_bond_alignments.get()) {
         // we need to reanchor and find tandem duplications
         
-        next_idx.store(0);
-        
         // the bond alignments for each leaf, so that they can be combined in a deterministic order
         std::vector<std::vector<std::pair<std::string, Alignment>>> leaf_bond_alns(leaves.size());
         
-        auto find_tandem_duplications = [&]() {
-            while (true) {
+        parallel_for(leaves.size(), main_execution.threads, [&](uint64_t i) {
+            auto& subproblem = *leaves[i];
+            auto& leaf_graph = subproblem.graph.get_base_graph();
+            auto& leaf_tableau = subproblem.graph.get_tableau();
+            
+            PathMerge<> path_merge(leaf_graph, leaf_tableau);
+            
+            // pull the matches that we queried
+            auto matches = std::move(match_query_memo[i].first);
+            auto chain = std::move(match_query_memo[i].second);
+            
+            auto mask = generate_diagonal_mask(matches);
+            logging::log(logging::Debug, "Initial mask consists of " + std::to_string(mask.size()) + " matches");
+            
+            StepIndex step_index;
+            
+            size_t bonds_identified = 0;
+            
+            for (size_t iter = 0; iter < max_tandem_duplication_search_rounds; ++iter) {
                 
-                size_t i = next_idx++;
-                if (i >= leaves.size()) {
+                logging::log(logging::Verbose, "Beginning round " + std::to_string(iter + 1) + " of tandem duplication detection of (at maximum) " + std::to_string(max_tandem_duplication_search_rounds) + " for sequence " + subproblem.name + ".");
+                
+                // get the next-best unmasked chain
+                auto secondary_chain = anchorer.anchor_chain(matches, leaf_graph, leaf_graph,
+                                                             leaf_tableau, leaf_tableau,
+                                                             path_merge, path_merge, 1,
+                                                             restrain_chaining_memory(1, 1, std::min<size_t>(main_execution.threads, leaves.size())),
+                                                             &mask, &intrinsic_scales[i]);
+                
+                // identify high-enough scoring segments
+                auto bonds = bonder.identify_bonds(leaf_graph, leaf_graph,
+                                                   leaf_tableau, leaf_tableau,
+                                                   path_merge, path_merge,
+                                                   chain, secondary_chain);
+                
+                bonder.deduplicate_self_bonds(bonds);
+                
+                log_memory_usage(logging::Debug);
+                
+                logging::log(logging::Verbose, "Found " + std::to_string(bonds.size()) + " tandem duplications in this round.");
+                
+                if (bonds.empty()) {
+                    // if we didn't find any bonds this round, we're unlikely to in the future
                     break;
                 }
                 
-                auto& subproblem = *leaves[i];
-                auto& leaf_graph = subproblem.graph.get_base_graph();
-                auto& leaf_tableau = subproblem.graph.get_tableau();
-                
-                PathMerge<> path_merge(leaf_graph, leaf_tableau);
-                
-                // pull the matches that we queried
-                auto matches = std::move(match_query_memo[i].first);
-                auto chain = std::move(match_query_memo[i].second);
-                
-                auto mask = generate_diagonal_mask(matches);
-                logging::log(logging::Debug, "Initial mask consists of " + std::to_string(mask.size()) + " matches");
-                
-                StepIndex step_index;
-                
-                size_t bonds_identified = 0;
-                
-                for (size_t iter = 0; iter < max_tandem_duplication_search_rounds; ++iter) {
-                    
-                    logging::log(logging::Verbose, "Beginning round " + std::to_string(iter + 1) + " of tandem duplication detection of (at maximum) " + std::to_string(max_tandem_duplication_search_rounds) + " for sequence " + subproblem.name + ".");
-                    
-                    // get the next-best unmasked chain
-                    auto secondary_chain = anchorer.anchor_chain(matches, leaf_graph, leaf_graph,
-                                                                 leaf_tableau, leaf_tableau,
-                                                                 path_merge, path_merge, 1,
-                                                                 restrain_chaining_memory(1, 1, std::min<size_t>(main_execution.threads, leaves.size())),
-                                                                 &mask, &intrinsic_scales[i]);
-                    
-                    // identify high-enough scoring segments
-                    auto bonds = bonder.identify_bonds(leaf_graph, leaf_graph,
-                                                       leaf_tableau, leaf_tableau,
-                                                       path_merge, path_merge,
-                                                       chain, secondary_chain);
-                    
-                    bonder.deduplicate_self_bonds(bonds);
-                    
-                    log_memory_usage(logging::Debug);
-                    
-                    logging::log(logging::Verbose, "Found " + std::to_string(bonds.size()) + " tandem duplications in this round.");
-                    
-                    if (bonds.empty()) {
-                        // if we didn't find any bonds this round, we're unlikely to in the future
-                        break;
-                    }
-                    
-                    if (iter == 0) {
-                        // initialize a step index
-                        step_index = std::move(StepIndex(leaf_graph));
-                    }
-                    
-                    // stitch the bonds into alignments
-                    for (auto& bond : bonds) {
-                        
-                        auto bond_chain = bonds_to_chain(leaf_graph, bond);
-                        
-                        static const bool instrument_bond_partition = false;
-                        if (instrument_bond_partition) {
-                            auto copy_chain = bond_chain; // because it will steal the anchors
-                            auto partitioned = partitioner.partition_anchors(copy_chain, leaf_graph, leaf_graph,
-                                                                             leaf_tableau, leaf_tableau,
-                                                                             path_merge, path_merge, true);
-                            std::cerr << "partitioned bond chain:\n";
-                            for (size_t i = 0; i < partitioned.size(); ++i) {
-                                std::cerr << '}' << '\t' << partitioned[i].front().walk1.front() << '\t' << partitioned[i].back().walk1.back() << '\t' << partitioned[i].front().walk2.front() << '\t' << partitioned[i].back().walk2.back() << '\n';
-                            }
-                        }
-                        
-                        // get the alignment with node IDs
-                        std::pair<std::string, Alignment> bond_aln(leaf_graph.path_name(0),
-                                                                   stitcher.internal_stitch(bond_chain, leaf_graph, path_merge));
-                        
-                        if (!bonds_prefix.empty()) {
-                            output_bond_alignment(bond_aln.second, leaf_graph, 0, bonds_identified);
-                        }
-                        
-                        // convert it to an alignment with path positions
-                        for (auto& aln_pair : bond_aln.second) {
-                            if (aln_pair.node_id1 != AlignedPair::gap) {
-                                aln_pair.node_id1 = step_index.path_steps(aln_pair.node_id1).front().second;
-                            }
-                            if (aln_pair.node_id2 != AlignedPair::gap) {
-                                aln_pair.node_id2 = step_index.path_steps(aln_pair.node_id2).front().second;
-                            }
-                        }
-                        
-                        // record the alignment
-                        leaf_bond_alns[i].emplace_back(std::move(bond_aln));
-                        
-                        ++bonds_identified;
-                    }
-                    
-                    if (iter != max_tandem_duplication_search_rounds) {
-                        // mask out anchors that overlap this chain's matches
-                        update_mask(matches, secondary_chain, mask, true);
-                        
-                        logging::log(logging::Debug, "Updated mask consists of " + std::to_string(mask.size()) + " matches");
-                    }
+                if (iter == 0) {
+                    // initialize a step index
+                    step_index = std::move(StepIndex(leaf_graph));
                 }
                 
-                // we're done with this leaf until the main execution
-                subproblem.graph.compress();
+                // stitch the bonds into alignments
+                for (auto& bond : bonds) {
+                    
+                    auto bond_chain = bonds_to_chain(leaf_graph, bond);
+                    
+                    static const bool instrument_bond_partition = false;
+                    if (instrument_bond_partition) {
+                        auto copy_chain = bond_chain; // because it will steal the anchors
+                        auto partitioned = partitioner.partition_anchors(copy_chain, leaf_graph, leaf_graph,
+                                                                         leaf_tableau, leaf_tableau,
+                                                                         path_merge, path_merge, true);
+                        std::cerr << "partitioned bond chain:\n";
+                        for (size_t i = 0; i < partitioned.size(); ++i) {
+                            std::cerr << '}' << '\t' << partitioned[i].front().walk1.front() << '\t' << partitioned[i].back().walk1.back() << '\t' << partitioned[i].front().walk2.front() << '\t' << partitioned[i].back().walk2.back() << '\n';
+                        }
+                    }
+                    
+                    // get the alignment with node IDs
+                    std::pair<std::string, Alignment> bond_aln(leaf_graph.path_name(0),
+                                                               stitcher.internal_stitch(bond_chain, leaf_graph, path_merge));
+                    
+                    if (!bonds_prefix.empty()) {
+                        output_bond_alignment(bond_aln.second, leaf_graph, 0, bonds_identified);
+                    }
+                    
+                    // convert it to an alignment with path positions
+                    for (auto& aln_pair : bond_aln.second) {
+                        if (aln_pair.node_id1 != AlignedPair::gap) {
+                            aln_pair.node_id1 = step_index.path_steps(aln_pair.node_id1).front().second;
+                        }
+                        if (aln_pair.node_id2 != AlignedPair::gap) {
+                            aln_pair.node_id2 = step_index.path_steps(aln_pair.node_id2).front().second;
+                        }
+                    }
+                    
+                    // record the alignment
+                    leaf_bond_alns[i].emplace_back(std::move(bond_aln));
+                    
+                    ++bonds_identified;
+                }
+                
+                if (iter != max_tandem_duplication_search_rounds) {
+                    // mask out anchors that overlap this chain's matches
+                    update_mask(matches, secondary_chain, mask, true);
+                    
+                    logging::log(logging::Debug, "Updated mask consists of " + std::to_string(mask.size()) + " matches");
+                }
             }
-        };
-        
-        std::vector<std::thread> workers;
-        for (size_t t = 0; t + 1 < main_execution.threads; ++t) {
-            workers.emplace_back(find_tandem_duplications);
-        }
-        find_tandem_duplications();
-        
-        for (auto& worker : workers) {
-            worker.join();
-        }
+            
+            // we're done with this leaf until the main execution
+            subproblem.graph.compress();
+        });
         
         for (auto& alns : leaf_bond_alns) {
             for (auto& bond_aln : alns) {
@@ -525,44 +482,15 @@ void Core::output_pairwise_alignments(bool cyclic) const {
         }
     };
     
-    if (main_execution.threads <= 1) {
-        // single threaded output
-        for (uint64_t path_id1 = 0; path_id1 < graph.path_size(); ++path_id1) {
-            for (uint64_t path_id2 = path_id1 + 1; path_id2 < graph.path_size(); ++path_id2) {
-                gen_pairwise_alignment(path_id1, path_id2);
-            }
+    // each pair is a separate job, so they can be output in parallel
+    parallel_for(graph.path_size() * graph.path_size(), main_execution.threads, [&](uint64_t idx) {
+        uint64_t path_id1 = idx / graph.path_size();
+        uint64_t path_id2 = idx % graph.path_size();
+        // ensure that each pair is only done once
+        if (path_id1 < path_id2) {
+            gen_pairwise_alignment(path_id1, path_id2);
         }
-    }
-    else {
-        // multi-threaded output
-        
-        // shared index assigned to a job
-        std::atomic<size_t> job_idx(0);
-        // thread pool
-        std::vector<std::thread> workers;
-        
-        for (uint64_t t = 0; t < main_execution.threads; ++t) {
-            workers.emplace_back([&]() {
-                while (true) {
-                    size_t idx = job_idx++;
-                    if (idx >= graph.path_size() * graph.path_size()) {
-                        break;
-                    }
-                    uint64_t path_id1 = idx / graph.path_size();
-                    uint64_t path_id2 = idx % graph.path_size();
-                    // ensure that each pair is only done once
-                    if (path_id1 >= path_id2) {
-                        continue;
-                    }
-                    gen_pairwise_alignment(path_id1, path_id2);
-                }
-            });
-        }
-        // barrier sync
-        for (auto& worker : workers) {
-            worker.join();
-        }
-    }
+    });
 }
 
 void Core::apply_bonds(std::vector<std::pair<std::string, Alignment>>& bond_alignments) {
@@ -1065,6 +993,10 @@ void Core::restart() {
 
 const Subproblem& Core::root_subproblem() const {
     return main_execution.final_subproblem();
+}
+
+Subproblem& Core::leaf_subproblem(const std::string& name) {
+    return main_execution.leaf_subproblem(name);
 }
 
 const Subproblem& Core::leaf_subproblem(const std::string& name) const {

@@ -91,6 +91,7 @@ public:
     const Subproblem& root_subproblem() const;
     
     // the leaf subproblem that corresponds to a sequences
+    Subproblem& leaf_subproblem(const std::string& name);
     const Subproblem& leaf_subproblem(const std::string& name) const;
     
 protected:

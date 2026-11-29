@@ -12,8 +12,6 @@
 #include <thread>
 #include <atomic>
 #include <functional>
-#include <chrono>
-#include <string>
 
 #include "centrolign/chain_merge.hpp"
 #include "centrolign/modify_graph.hpp"
@@ -130,64 +128,6 @@ private:
     static void do_project(const BGraph& graph, SubGraphInfo& subgraph,
                            const StepIndex& step_index);
 };
-
-/*
- * Timing and work counters for the main loop of the sparse chaining DPs, to measure how well
- * the work parallelizes
- */
-class SparseDPProfiler {
-public:
-    SparseDPProfiler(const std::vector<uint64_t>& partition_begin, const std::vector<uint64_t>& partition_end);
-
-    static inline uint64_t now();
-
-    // main thread: record time spent preparing a node's batches
-    inline void add_build(uint64_t begin, uint64_t end);
-    // main thread: mark the start of a synchronized batch, returns the time
-    inline uint64_t signal();
-    // any thread: record its work on the current batch (thread 0 is the main thread), with its updates
-    // in [begin, updates_end), waiting for the other threads' updates, and its queries in [queries_begin, end)
-    inline void add_work(uint64_t thread, uint64_t begin, uint64_t updates_end, uint64_t queries_begin, uint64_t end,
-                         size_t num_updates, size_t num_query_pairs);
-    // main thread: record the end of a batch, after all threads finished their work
-    void finish_batch(size_t batch_size, uint64_t signal_time, uint64_t own_end, uint64_t wait_end);
-    // main thread: record time spent reducing the results of a batch
-    inline void add_reduce(uint64_t begin, uint64_t end);
-
-    // log the summary at Debug level
-    void log(const std::string& name, size_t num_nodes, uint64_t begin, uint64_t end) const;
-
-private:
-
-    // per-thread counters, padded so that threads don't write to the same cache line
-    struct ThreadStats {
-        uint64_t update_nanos = 0;
-        uint64_t query_nanos = 0;
-        uint64_t barrier_nanos = 0;
-        uint64_t wake_nanos = 0;
-        uint64_t last_busy_nanos = 0;
-        uint64_t num_updates = 0;
-        uint64_t num_query_pairs = 0;
-        char padding[64];
-    };
-
-    static const size_t num_size_classes = 4;
-
-    std::vector<uint64_t> partition_begin;
-    std::vector<uint64_t> partition_end;
-    std::vector<ThreadStats> thread_stats;
-    std::atomic<uint64_t> signal_time;
-
-    uint64_t build_nanos = 0;
-    uint64_t wait_nanos = 0;
-    uint64_t reduce_nanos = 0;
-    double imbalance_nanos = 0.0;
-    uint64_t num_batches = 0;
-    uint64_t num_queries = 0;
-    std::array<uint64_t, num_size_classes> class_batches;
-    std::array<uint64_t, num_size_classes> class_nanos;
-};
-
 
 /*
  * Data structure finding anchors between two graphs
@@ -751,64 +691,47 @@ void Anchorer::fill_in_anchor_chain(std::vector<anchor_t>& anchors,
     
     // the subproblems are independent, so we parallelize across them, and only parallelize within
     // them if there are fewer subproblems than threads
-    uint64_t num_threads = std::max<uint64_t>(1, std::min<uint64_t>(threads, fill_in_graphs.size()));
     uint64_t subproblem_threads = std::max<uint64_t>(1, threads / std::max<uint64_t>(1, fill_in_graphs.size()));
     
     // take one problem at a time, since the problem sizes vary widely
-    std::atomic<size_t> next_idx(0);
-    auto do_fill_in_subproblems = [&]() {
-        while (true) {
-            size_t k = next_idx++;
-            if (k >= fill_in_graphs.size()) {
-                break;
-            }
-            size_t i = indexes[k];
-            
-            XMerge fill_in_xmerge1(fill_in_graphs[i].first.subgraph);
-            XMerge fill_in_xmerge2(fill_in_graphs[i].second.subgraph);
+    parallel_for(fill_in_graphs.size(), threads, [&](uint64_t k) {
+        size_t i = indexes[k];
+        
+        XMerge fill_in_xmerge1(fill_in_graphs[i].first.subgraph);
+        XMerge fill_in_xmerge2(fill_in_graphs[i].second.subgraph);
     
-            std::unordered_set<std::tuple<size_t, size_t, size_t>> fill_in_masked_matches;
-            if (masked_matches) {
-                // translate the masked indexes for the new set
-                const auto& fill_in_origin = match_origin[i];
-                for (size_t set = 0; set < fill_in_origin.size(); ++set) {
-                    size_t orig_set = fill_in_origin[set].first;
-                    const auto& walks = fill_in_origin[set].second;
-                    for (size_t idx1 = 0; idx1 < walks.first.size(); ++idx1) {
-                        size_t orig_idx1 = walks.first[idx1];
-                        for (size_t idx2 = 0; idx2 < walks.second.size(); ++idx2) {
-                            size_t orig_idx2 = walks.second[idx2];
-                            if (masked_matches->count(std::make_tuple(orig_set, orig_idx1, orig_idx2))) {
-                                fill_in_masked_matches.emplace(set, idx1, idx2);
-                            }
+        std::unordered_set<std::tuple<size_t, size_t, size_t>> fill_in_masked_matches;
+        if (masked_matches) {
+            // translate the masked indexes for the new set
+            const auto& fill_in_origin = match_origin[i];
+            for (size_t set = 0; set < fill_in_origin.size(); ++set) {
+                size_t orig_set = fill_in_origin[set].first;
+                const auto& walks = fill_in_origin[set].second;
+                for (size_t idx1 = 0; idx1 < walks.first.size(); ++idx1) {
+                    size_t orig_idx1 = walks.first[idx1];
+                    for (size_t idx2 = 0; idx2 < walks.second.size(); ++idx2) {
+                        size_t orig_idx2 = walks.second[idx2];
+                        if (masked_matches->count(std::make_tuple(orig_set, orig_idx1, orig_idx2))) {
+                            fill_in_masked_matches.emplace(set, idx1, idx2);
                         }
                     }
                 }
             }
-    
-            fill_in_anchors[i] = std::move(anchor_chain(fill_in_matches[i],
-                                                        fill_in_graphs[i].first.subgraph,
-                                                        fill_in_graphs[i].second.subgraph,
-                                                        fill_in_xmerge1, fill_in_xmerge2, subproblem_threads,
-                                                        restrain_memory,
-                                                        &fill_in_graphs[i].first.sources,
-                                                        &fill_in_graphs[i].second.sources,
-                                                        &fill_in_graphs[i].first.sinks,
-                                                        &fill_in_graphs[i].second.sinks,
-                                                        budgets[i], true,
-                                                        local_chaining_algorithm, anchor_scale,
-                                                        &fill_in_masked_matches));
         }
-    };
     
-    std::vector<std::thread> workers;
-    for (uint64_t t = 1; t < num_threads; ++t) {
-        workers.emplace_back(do_fill_in_subproblems);
-    }
-    do_fill_in_subproblems();
-    for (auto& worker : workers) {
-        worker.join();
-    }
+        fill_in_anchors[i] = std::move(anchor_chain(fill_in_matches[i],
+                                                    fill_in_graphs[i].first.subgraph,
+                                                    fill_in_graphs[i].second.subgraph,
+                                                    fill_in_xmerge1, fill_in_xmerge2, subproblem_threads,
+                                                    restrain_memory,
+                                                    &fill_in_graphs[i].first.sources,
+                                                    &fill_in_graphs[i].second.sources,
+                                                    &fill_in_graphs[i].first.sinks,
+                                                    &fill_in_graphs[i].second.sinks,
+                                                    budgets[i], true,
+                                                    local_chaining_algorithm, anchor_scale,
+                                                    &fill_in_masked_matches));
+    });
     
     merge_fill_in_chains(anchors, fill_in_anchors, fill_in_graphs, match_origin);
     
@@ -1732,28 +1655,9 @@ std::vector<anchor_t> Anchorer::sparse_chain_dp(const std::vector<match_set_t>& 
     match_bank.initialize_dp(initial_weight, threads);
     
     
-    // run a function that pulls work items dynamically from an atomic counter on multiple threads
-    auto run_dynamically = [&](uint64_t num_items, const std::function<void(uint64_t)>& work) {
-        std::atomic<uint64_t> next_item(0);
-        auto run_items = [&]() {
-            for (uint64_t i = next_item++; i < num_items; i = next_item++) {
-                work(i);
-            }
-        };
-        uint64_t num_threads = std::max<uint64_t>(1, std::min<uint64_t>(threads, num_items));
-        std::vector<std::thread> workers;
-        for (uint64_t t = 1; t < num_threads; ++t) {
-            workers.emplace_back(run_items);
-        }
-        run_items();
-        for (auto& worker : workers) {
-            worker.join();
-        }
-    };
-    
     // sort one time to speed up construction across chains
     // TODO: we could use integer sort to exchange O(n log n) with O(V)
-    run_dynamically(search_tree_data.size(), [&](uint64_t j) {
+    parallel_for(search_tree_data.size(), threads, [&](uint64_t j) {
         std::stable_sort(search_tree_data[j].begin(), search_tree_data[j].end());
     });
     
@@ -1763,7 +1667,7 @@ std::vector<anchor_t> Anchorer::sparse_chain_dp(const std::vector<match_set_t>& 
     search_trees.resize(chain_merge1.chain_size());
     
     // the chain1 rows are independent and only read the search tree data
-    run_dynamically(chain_merge1.chain_size(), [&](uint64_t i) {
+    parallel_for(chain_merge1.chain_size(), threads, [&](uint64_t i) {
         auto& chain_search_trees = search_trees[i];
         chain_search_trees.reserve(chain_merge2.chain_size());
         for (size_t j = 0; j < search_tree_data.size(); ++j) {
@@ -1810,10 +1714,10 @@ std::vector<anchor_t> Anchorer::sparse_chain_dp(const std::vector<match_set_t>& 
         std::cerr << "beginning main DP iteration\n";
     }
     
-    // as in the affine algorithm, both the update and query phases of each node's DP are parallelized over
-    // the chain2 dimension. each search tree is indexed by a single chain2, so a worker that owns a chain2
-    // range is the only thread that touches the trees in that range. workers accumulate their best result
-    // per query into a thread-local buffer and the main thread reduces them serially afterward.
+    // both the update and query phases of each node's DP are parallelized over the chain2 dimension. each
+    // search tree is indexed by a single chain2, so a worker that owns a chain2 range is the only thread
+    // that touches the trees in that range. workers accumulate their best result per query into a
+    // thread-local buffer and the main thread reduces them serially afterward.
     
     // a single unit of update work: a match ending on the current node, with its final DP value
     struct UpdateItem {
@@ -1830,8 +1734,7 @@ std::vector<anchor_t> Anchorer::sparse_chain_dp(const std::vector<match_set_t>& 
     };
     
     // load the DP values of the update batch into the search trees over a contiguous chain2 range
-    auto run_updates = [&](const std::vector<UpdateItem>& update_batch, uint64_t chain2_begin, uint64_t chain2_end) -> size_t {
-        size_t num_updates = 0;
+    auto run_updates = [&](const std::vector<UpdateItem>& update_batch, uint64_t chain2_begin, uint64_t chain2_end) {
         for (const auto& item : update_batch) {
             uint64_t chain2;
             size_t index2;
@@ -1845,9 +1748,7 @@ std::vector<anchor_t> Anchorer::sparse_chain_dp(const std::vector<match_set_t>& 
             if ((*it).second < item.dp_val) {
                 tree.update(it, item.dp_val);
             }
-            ++num_updates;
         }
-        return num_updates;
     };
     
     // find the best predecessor of one query among the trees of a contiguous chain2 range, scanning chain2
@@ -1900,8 +1801,6 @@ std::vector<anchor_t> Anchorer::sparse_chain_dp(const std::vector<match_set_t>& 
         partition_end[t] = (chain_merge2.chain_size() * (t + 1)) / num_threads;
     }
     
-    SparseDPProfiler profiler(partition_begin, partition_end);
-    
     // shared state for dispatching batches to persistent workers
     std::vector<UpdateItem> update_batch;
     std::vector<QueryItem> query_batch;
@@ -1915,7 +1814,7 @@ std::vector<anchor_t> Anchorer::sparse_chain_dp(const std::vector<match_set_t>& 
     // the next query to be claimed in each partition, padded so that threads don't write to the same cache line
     struct SegmentCounter {
         std::atomic<uint64_t> next_query;
-        char padding[64];
+        char padding[128]; // enough for 128-byte cache lines (Apple, POWER) and Intel's adjacent-line prefetch
     };
     std::vector<SegmentCounter> segment_counters(num_segments);
     std::atomic<uint64_t> updates_done(0); // bumped by each thread after applying its updates
@@ -1926,16 +1825,12 @@ std::vector<anchor_t> Anchorer::sparse_chain_dp(const std::vector<match_set_t>& 
     // one thread's share of the current batch: the updates to the trees in its own chain2 partition,
     // and then work items claimed dynamically once all of the threads' updates are in the trees
     auto run_batch = [&](uint64_t t) {
-        uint64_t work_begin = SparseDPProfiler::now();
-        size_t num_updates = run_updates(update_batch, partition_begin[t], partition_end[t]);
-        uint64_t updates_end = SparseDPProfiler::now();
+        run_updates(update_batch, partition_begin[t], partition_end[t]);
         // the queries can read any tree, so they have to wait for every thread's updates
         updates_done.fetch_add(1);
         while (updates_done.load() != num_threads) {
             std::this_thread::yield();
         }
-        uint64_t queries_begin = SparseDPProfiler::now();
-        size_t num_query_pairs = 0;
         uint64_t num_queries = query_batch.size();
         for (uint64_t k = 0; k < num_segments; ++k) {
             // our own partition first, then the others
@@ -1949,11 +1844,8 @@ std::vector<anchor_t> Anchorer::sparse_chain_dp(const std::vector<match_set_t>& 
                 for (uint64_t j = i, end = std::min(i + queries_per_claim, num_queries); j < end; ++j) {
                     item_results[j * num_segments + s] = query_range(query_batch[j], partition_begin[s], partition_end[s]);
                 }
-                num_query_pairs += (std::min(i + queries_per_claim, num_queries) - i) * (partition_end[s] - partition_begin[s]);
             }
         }
-        profiler.add_work(t, work_begin, updates_end, queries_begin, SparseDPProfiler::now(),
-                          num_updates, num_query_pairs);
     };
     
     std::vector<std::thread> workers;
@@ -1989,11 +1881,9 @@ std::vector<anchor_t> Anchorer::sparse_chain_dp(const std::vector<match_set_t>& 
     }
     
     size_t iter = 0;
-    uint64_t dp_begin = SparseDPProfiler::now();
     for (uint64_t node_id : topological_order(graph1)) {
         
         ++iter;
-        uint64_t node_begin = SparseDPProfiler::now();
         if (logging::level >= logging::Verbose && iter % 1000000 == 0 && !suppress_verbose_logging) {
             logging::log(logging::Verbose, "Iteration " + std::to_string(iter) + " of " + std::to_string(graph1.node_size()) + " in sparse chaining algorithm.");
         }
@@ -2044,7 +1934,6 @@ std::vector<anchor_t> Anchorer::sparse_chain_dp(const std::vector<match_set_t>& 
         if (query_batch.empty()) {
             // nothing to query on this node, so no need to synchronize the workers. the search trees
             // are only read by queries, so we can defer the updates and flush them with the next batch
-            profiler.add_build(node_begin, SparseDPProfiler::now());
             continue;
         }
         
@@ -2061,30 +1950,21 @@ std::vector<anchor_t> Anchorer::sparse_chain_dp(const std::vector<match_set_t>& 
         if (use_threads) {
             // signal the workers to start the batch, then do our share
             workers_done.store(0);
-            uint64_t signal_time = profiler.signal();
-            profiler.add_build(node_begin, signal_time);
             generation.fetch_add(1);
             run_batch(0);
-            uint64_t work_end = SparseDPProfiler::now();
             // wait for all workers to finish this batch
             while (workers_done.load() != num_threads - 1) {
                 std::this_thread::yield();
             }
-            profiler.finish_batch(query_batch.size(), signal_time, work_end, SparseDPProfiler::now());
         }
         else {
-            uint64_t work_begin = SparseDPProfiler::now();
-            profiler.add_build(node_begin, work_begin);
             run_batch(0);
-            uint64_t work_end = SparseDPProfiler::now();
-            profiler.finish_batch(query_batch.size(), work_begin, work_end, work_end);
         }
         // the pending updates have all been flushed into the search trees
         update_batch.clear();
         
         // apply the results serially, in query order and then chain2 order, so that ties resolve as they
         // would in a serial pass
-        uint64_t reduce_begin = SparseDPProfiler::now();
         for (size_t q = 0; q < query_batch.size(); ++q) {
             const auto& match_id = query_batch[q].match_id;
             for (uint64_t k = q * num_segments, end = k + num_segments; k < end; ++k) {
@@ -2094,13 +1974,6 @@ std::vector<anchor_t> Anchorer::sparse_chain_dp(const std::vector<match_set_t>& 
                 }
             }
         }
-        profiler.add_reduce(reduce_begin, SparseDPProfiler::now());
-    }
-    
-    uint64_t dp_end = SparseDPProfiler::now();
-    // also log large DPs that otherwise suppress logging, such as calibration
-    if (logging::level >= logging::Debug && (!suppress_verbose_logging || dp_end - dp_begin >= 10000000000ull)) {
-        profiler.log("Free-gap sparse", iter, dp_begin, dp_end);
     }
     
     // tear down the persistent workers
@@ -2506,35 +2379,21 @@ std::vector<anchor_t> Anchorer::sparse_affine_chain_dp(const std::vector<match_s
     using GappedTree = MultiOrthogonalMaxSearchTree<key_t, UIntDist, ScoreFloat, UIntAnchor, 2, NumPW, ShiftMatchVector, DistVector, AnchorVector>;
     std::vector<std::vector<GappedTree>> search_trees(xmerge1.chain_size());
     // the path1 rows are independent, so threads take them dynamically
-    std::atomic<uint64_t> next_p1(0);
-    auto build_search_tree_rows = [&]() {
-        for (uint64_t p1 = next_p1++; p1 < xmerge1.chain_size(); p1 = next_p1++) {
-            auto& tree_row = search_trees[p1];
-            tree_row.reserve(xmerge2.chain_size());
-            for (uint64_t p2 = 0; p2 < xmerge2.chain_size(); ++p2) {
-                tree_row.emplace_back(search_tree_data[p1][p2], mininf);
-                if (verbose_memory && !suppress_verbose_logging) {
-                    logging::log(logging::Debug, "Search tree for path combination (" + std::to_string(p1) + ", " + std::to_string(p2) + ") is occupying " + format_memory_usage(tree_row.back().memory_size()) + ".");
-                    logging::log(logging::Debug, "Current memory usage is " + format_memory_usage(current_memory_usage()) + ".");
-                }
-                {
-                    // clear the data
-                    auto dummy = std::move(search_tree_data[p1][p2]);
-                }
+    parallel_for(xmerge1.chain_size(), threads, [&](uint64_t p1) {
+        auto& tree_row = search_trees[p1];
+        tree_row.reserve(xmerge2.chain_size());
+        for (uint64_t p2 = 0; p2 < xmerge2.chain_size(); ++p2) {
+            tree_row.emplace_back(search_tree_data[p1][p2], mininf);
+            if (verbose_memory && !suppress_verbose_logging) {
+                logging::log(logging::Debug, "Search tree for path combination (" + std::to_string(p1) + ", " + std::to_string(p2) + ") is occupying " + format_memory_usage(tree_row.back().memory_size()) + ".");
+                logging::log(logging::Debug, "Current memory usage is " + format_memory_usage(current_memory_usage()) + ".");
+            }
+            {
+                // clear the data
+                auto dummy = std::move(search_tree_data[p1][p2]);
             }
         }
-    };
-    {
-        uint64_t num_threads = std::max<uint64_t>(1, std::min<uint64_t>(threads, xmerge1.chain_size()));
-        std::vector<std::thread> workers;
-        for (uint64_t t = 1; t < num_threads; ++t) {
-            workers.emplace_back(build_search_tree_rows);
-        }
-        build_search_tree_rows();
-        for (auto& worker : workers) {
-            worker.join();
-        }
-    }
+    });
     
     
     // clear the search tree data
@@ -2709,8 +2568,7 @@ std::vector<anchor_t> Anchorer::sparse_affine_chain_dp(const std::vector<match_s
 
     // load the DP values of the update batch into the search trees over a contiguous chain2 range.
     // only touches trees in that range, so it is safe to run concurrently across disjoint chain2 ranges.
-    auto run_updates = [&](const std::vector<UpdateItem>& update_batch, uint64_t chain2_begin, uint64_t chain2_end) -> size_t {
-        size_t num_updates = 0;
+    auto run_updates = [&](const std::vector<UpdateItem>& update_batch, uint64_t chain2_begin, uint64_t chain2_end) {
         for (const auto& item : update_batch) {
             const auto& match_id = item.match_id;
             ScoreFloat dp_val = item.dp_val;
@@ -2746,11 +2604,9 @@ std::vector<anchor_t> Anchorer::sparse_affine_chain_dp(const std::vector<match_s
                         auto& tree = search_trees[p1][p2];
                         tree.update(tree.find(key1, key2), values);
                     }
-                    ++num_updates;
                 }
             }
         }
-        return num_updates;
     };
 
     // find the best predecessor of one query among the trees of a contiguous chain2 range, scanning chain2
@@ -2823,8 +2679,6 @@ std::vector<anchor_t> Anchorer::sparse_affine_chain_dp(const std::vector<match_s
         partition_end[t] = (xmerge2.chain_size() * (t + 1)) / num_threads;
     }
     
-    SparseDPProfiler profiler(partition_begin, partition_end);
-    
     // shared state for dispatching batches to persistent workers
     std::vector<UpdateItem> update_batch;
     std::vector<QueryItem> query_batch;
@@ -2837,7 +2691,7 @@ std::vector<anchor_t> Anchorer::sparse_affine_chain_dp(const std::vector<match_s
     // the next query to be claimed in each partition, padded so that threads don't write to the same cache line
     struct SegmentCounter {
         std::atomic<uint64_t> next_query;
-        char padding[64];
+        char padding[128]; // enough for 128-byte cache lines (Apple, POWER) and Intel's adjacent-line prefetch
     };
     std::vector<SegmentCounter> segment_counters(num_segments);
     std::atomic<uint64_t> updates_done(0); // bumped by each thread after applying its updates
@@ -2848,16 +2702,12 @@ std::vector<anchor_t> Anchorer::sparse_affine_chain_dp(const std::vector<match_s
     // one thread's share of the current batch: the updates to the trees in its own chain2 partition,
     // and then work items claimed dynamically once all of the threads' updates are in the trees
     auto run_batch = [&](uint64_t t) {
-        uint64_t work_begin = SparseDPProfiler::now();
-        size_t num_updates = run_updates(update_batch, partition_begin[t], partition_end[t]);
-        uint64_t updates_end = SparseDPProfiler::now();
+        run_updates(update_batch, partition_begin[t], partition_end[t]);
         // the queries can read any tree, so they have to wait for every thread's updates
         updates_done.fetch_add(1);
         while (updates_done.load() != num_threads) {
             std::this_thread::yield();
         }
-        uint64_t queries_begin = SparseDPProfiler::now();
-        size_t num_query_pairs = 0;
         uint64_t num_queries = query_batch.size();
         for (uint64_t k = 0; k < num_segments; ++k) {
             // our own partition first, then the others
@@ -2870,11 +2720,8 @@ std::vector<anchor_t> Anchorer::sparse_affine_chain_dp(const std::vector<match_s
             // the items are expensive, so they are claimed one at a time
             for (uint64_t j = next_query.fetch_add(1); j < num_queries; j = next_query.fetch_add(1)) {
                 item_results[j * num_segments + s] = query_range(query_batch[j], partition_begin[s], partition_end[s]);
-                num_query_pairs += partition_end[s] - partition_begin[s];
             }
         }
-        profiler.add_work(t, work_begin, updates_end, queries_begin, SparseDPProfiler::now(),
-                          num_updates, num_query_pairs);
     };
     
     std::vector<std::thread> workers;
@@ -2910,11 +2757,9 @@ std::vector<anchor_t> Anchorer::sparse_affine_chain_dp(const std::vector<match_s
     }
     
     size_t iter = 0;
-    uint64_t dp_begin = SparseDPProfiler::now();
     for (uint64_t node_id : topological_order(graph1)) {
         
         ++iter;
-        uint64_t node_begin = SparseDPProfiler::now();
         if (logging::level >= logging::Verbose && iter % 250000 == 0 && !suppress_verbose_logging) {
             logging::log(logging::Verbose, "Iteration " + std::to_string(iter) + " of " + std::to_string(graph1.node_size()) + " in sparse chaining algorithm.");
         }
@@ -2966,7 +2811,6 @@ std::vector<anchor_t> Anchorer::sparse_affine_chain_dp(const std::vector<match_s
         if (query_batch.empty()) {
             // nothing to query on this node, so no need to synchronize the workers. the search trees
             // are only read by queries, so we can defer the updates and flush them with the next batch
-            profiler.add_build(node_begin, SparseDPProfiler::now());
             continue;
         }
         
@@ -2980,30 +2824,21 @@ std::vector<anchor_t> Anchorer::sparse_affine_chain_dp(const std::vector<match_s
         if (use_threads) {
             // signal the workers to start the batch, then do our share
             workers_done.store(0);
-            uint64_t signal_time = profiler.signal();
-            profiler.add_build(node_begin, signal_time);
             generation.fetch_add(1);
             run_batch(0);
-            uint64_t work_end = SparseDPProfiler::now();
             // wait for all workers to finish this batch
             while (workers_done.load() != num_threads - 1) {
                 std::this_thread::yield();
             }
-            profiler.finish_batch(query_batch.size(), signal_time, work_end, SparseDPProfiler::now());
         }
         else {
-            uint64_t work_begin = SparseDPProfiler::now();
-            profiler.add_build(node_begin, work_begin);
             run_batch(0);
-            uint64_t work_end = SparseDPProfiler::now();
-            profiler.finish_batch(query_batch.size(), work_begin, work_end, work_end);
         }
         // the pending updates have all been flushed into the search trees
         update_batch.clear();
         
         // apply the results serially, in query order and then chain2 order, so that ties resolve as they
         // would in a serial pass
-        uint64_t reduce_begin = SparseDPProfiler::now();
         for (size_t q = 0; q < query_batch.size(); ++q) {
             const auto& match_id = query_batch[q].match_id;
             for (uint64_t k = q * num_segments, end = k + num_segments; k < end; ++k) {
@@ -3013,13 +2848,6 @@ std::vector<anchor_t> Anchorer::sparse_affine_chain_dp(const std::vector<match_s
                 }
             }
         }
-        profiler.add_reduce(reduce_begin, SparseDPProfiler::now());
-    }
-    
-    uint64_t dp_end = SparseDPProfiler::now();
-    // also log large DPs that otherwise suppress logging, such as calibration
-    if (logging::level >= logging::Debug && (!suppress_verbose_logging || dp_end - dp_begin >= 10000000000ull)) {
-        profiler.log("Affine sparse", iter, dp_begin, dp_end);
     }
     
     // tear down the persistent workers
@@ -3265,37 +3093,6 @@ void Anchorer::instrument_anchor_chain(const std::vector<anchor_t>& chain, doubl
 
 
 
-inline uint64_t SparseDPProfiler::now() {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-
-inline void SparseDPProfiler::add_build(uint64_t begin, uint64_t end) {
-    build_nanos += end - begin;
-}
-
-inline uint64_t SparseDPProfiler::signal() {
-    uint64_t time = now();
-    signal_time.store(time);
-    return time;
-}
-
-inline void SparseDPProfiler::add_work(uint64_t thread, uint64_t begin, uint64_t updates_end, uint64_t queries_begin, uint64_t end,
-                                       size_t num_updates, size_t num_query_pairs) {
-    auto& stats = thread_stats[thread];
-    if (thread != 0) {
-        stats.wake_nanos += begin - signal_time.load();
-    }
-    stats.update_nanos += updates_end - begin;
-    stats.barrier_nanos += queries_begin - updates_end;
-    stats.query_nanos += end - queries_begin;
-    stats.last_busy_nanos = (updates_end - begin) + (end - queries_begin);
-    stats.num_updates += num_updates;
-    stats.num_query_pairs += num_query_pairs;
-}
-
-inline void SparseDPProfiler::add_reduce(uint64_t begin, uint64_t end) {
-    reduce_nanos += end - begin;
-}
 
 }
 
