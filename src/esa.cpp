@@ -157,10 +157,10 @@ void ESA::split_chunks(uint64_t threads, std::vector<size_t>& splits, std::vecto
         }
     }
     splits.push_back(lcp_array.size());
-    const size_t num_chunks = splits.size() - 1;
+    size_t num_chunks = splits.size() - 1;
     
     // group consecutive chunks into work items of a target size
-    const size_t target_size = std::max<size_t>(1, lcp_array.size() / (16 * threads));
+    size_t target_size = std::max<size_t>(1, lcp_array.size() / (16 * threads));
     item_begins.clear();
     item_begins.push_back(0);
     for (size_t k = 0; k < num_chunks; ++k) {
@@ -178,8 +178,7 @@ std::vector<std::vector<size_t>> ESA::index_color_set_size(uint64_t threads) con
     static const bool debug = false;
     
     // these will be filled out with the number of duplicate IDs in the subtree
-    // note: we will only query this with LCAs, which can't be leaves, so we skip
-    // the leaf annoataions
+    // note: we will only query this with LCAs, which can't be leaves, so we skip the leaf annoataions
     std::vector<std::vector<size_t>> component_repeat_counts(component_ranked_ids.size());
     for (auto& counts : component_repeat_counts) {
         counts.resize(leaf_to_comp.size(), 0);

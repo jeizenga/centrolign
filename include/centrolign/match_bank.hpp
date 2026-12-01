@@ -8,6 +8,7 @@
 #include <atomic>
 
 #include "centrolign/match_finder.hpp"
+#include "centrolign/memory.hpp"
 
 namespace centrolign {
 

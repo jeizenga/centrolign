@@ -13,6 +13,7 @@
 #include "centrolign/chain_merge.hpp"
 #include "centrolign/path_merge.hpp"
 #include "centrolign/utility.hpp"
+#include "centrolign/memory.hpp"
 #include "centrolign/determinize.hpp"
 #include "centrolign/logging.hpp"
 #include "centrolign/gfa.hpp"

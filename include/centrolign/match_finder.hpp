@@ -12,6 +12,7 @@
 #include "centrolign/gesa.hpp"
 #include "centrolign/score_function.hpp"
 #include "centrolign/utility.hpp"
+#include "centrolign/memory.hpp"
 #include "centrolign/simplifier.hpp"
 
 namespace centrolign {

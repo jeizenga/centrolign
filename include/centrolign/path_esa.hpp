@@ -127,7 +127,7 @@ PathESA::PathESA(const BGraph* const* const graphs,
     logging::log(logging::Debug, "Constructing LCP array");
     
     // the suffix array is divided into a few blocks per thread for the parallel portions
-    const size_t num_blocks = std::max<size_t>(1, std::min<size_t>(suffix_array.size(), 4 * threads));
+    size_t num_blocks = std::max<size_t>(1, std::min<size_t>(suffix_array.size(), 4 * threads));
     auto block_begin = [&](size_t b) {
         return suffix_array.size() * b / num_blocks;
     };
@@ -143,7 +143,6 @@ PathESA::PathESA(const BGraph* const* const graphs,
         }
     });
     lcp_array = std::move(construct_lcp_array(joined_seq, suffix_array, inverse_suffix_array, threads));
-    
     
     if (debug) {
         std::cerr << "constructing component rank tables\n";
@@ -162,6 +161,7 @@ PathESA::PathESA(const BGraph* const* const graphs,
     });
     
     // convert the counts to the within-component rank at the start of each block
+    // TODO: parallel scan to multithread this
     nearest_comp_rank.resize(size);
     component_ranked_ids.resize(size);
     for (size_t c = 0; c < size; ++c) {
@@ -225,8 +225,8 @@ std::vector<size_t> PathESA::construct_lcp_array(const StringLike& str,
     
     // note: we skip the last position because the end sentinel always goes to the first
     // position, so there is no previous suffix
-    const size_t n = str.size() - 1;
-    const size_t num_chunks = std::max<size_t>(1, std::min<size_t>(n, 4 * threads));
+    size_t n = str.size() - 1;
+    size_t num_chunks = std::max<size_t>(1, std::min<size_t>(n, 4 * threads));
     parallel_for(num_chunks, threads, [&](uint64_t c) {
         size_t length_matched = 0;
         for (size_t i = n * c / num_chunks, end = n * (c + 1) / num_chunks; i < end; ++i) {

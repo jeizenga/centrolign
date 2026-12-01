@@ -6,6 +6,7 @@
 
 #include "centrolign/logging.hpp"
 #include "centrolign/utility.hpp"
+#include "centrolign/memory.hpp"
 
 namespace centrolign {
 

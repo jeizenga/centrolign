@@ -1,12 +1,12 @@
 #include "centrolign/execution.hpp"
 
 #include <stdexcept>
-#include <cstdio>
 
 #include "centrolign/logging.hpp"
 #include "centrolign/gfa.hpp"
 #include "centrolign/step_index.hpp"
 #include "centrolign/utility.hpp"
+#include "centrolign/memory.hpp"
 
 namespace centrolign {
 
@@ -212,9 +212,9 @@ void Execution::execute(const std::function<void(const ProgressiveStep&)>& do_su
     while (!get_scheduler()->finished()) {
         
         // let the scheduler decide what comes next
-        uint64_t node_id, task_threads;
+        uint64_t node_id;
         bool restrain_memory;
-        std::tie(node_id, task_threads, restrain_memory) = get_scheduler()->next();
+        std::tie(node_id, restrain_memory) = get_scheduler()->next();
         
         // convert it into a progression MSA step
         ProgressiveStep next_step;
@@ -229,7 +229,6 @@ void Execution::execute(const std::function<void(const ProgressiveStep&)>& do_su
         
         next_step.child1 = &subproblems[children.front()];
         next_step.child2 = &subproblems[children.back()];
-        next_step.thread_budget = task_threads;
         next_step.live_thread_budget = get_scheduler()->thread_grant(node_id);
         next_step.restrain_memory = restrain_memory;
                 
@@ -334,7 +333,7 @@ void MainExecution::restart(bool preserve_leaves) {
     
     // do the largest problems first so that they don't end up as stragglers
     std::stable_sort(to_load.begin(), to_load.end(), [](const std::tuple<uint64_t, std::string, size_t>& a,
-                                                         const std::tuple<uint64_t, std::string, size_t>& b) {
+                                                        const std::tuple<uint64_t, std::string, size_t>& b) {
         return std::get<2>(a) > std::get<2>(b);
     });
     
@@ -402,24 +401,6 @@ std::string MainExecution::subproblem_alignment_file_name(const Subproblem& subp
 
 std::string MainExecution::subproblem_info_file_name() const {
     return subproblems_prefix + "_info.txt";
-}
-
-// write to a temporary file and then rename it, so that a file with the final name is always complete
-static void write_file_atomically(const std::string& file_name, const std::function<void(std::ostream&)>& write) {
-    
-    auto temp_file_name = file_name + ".tmp";
-    ofstream out(temp_file_name);
-    if (!out) {
-        throw std::runtime_error("Failed to write to file " + temp_file_name);
-    }
-    write(out);
-    out.close();
-    if (!out) {
-        throw std::runtime_error("Failed to write to file " + temp_file_name);
-    }
-    if (std::rename(temp_file_name.c_str(), file_name.c_str()) != 0) {
-        throw std::runtime_error("Failed to rename file " + temp_file_name + " to " + file_name);
-    }
 }
 
 void MainExecution::emit_subproblem(const ProgressiveStep& step) {
@@ -518,7 +499,7 @@ void MainExecution::execute(const std::function<void(const ProgressiveStep&)>& d
     Execution::execute(do_subproblem_postscript);
 }
 
-SubproblemScheduler::SubproblemScheduler(const Tree& tree, uint64_t threads) : threads(threads), subproblem_finished(tree.node_size(), false) {
+SubproblemScheduler::SubproblemScheduler(const Tree& tree) : subproblem_finished(tree.node_size(), false) {
     
 }
 
@@ -526,7 +507,7 @@ bool SubproblemScheduler::is_complete(uint64_t node_id) const {
     return subproblem_finished[node_id];
 }
 
-SerialScheduler::SerialScheduler(const Tree& tree, uint64_t threads) : SubproblemScheduler(tree, threads), all_threads(threads) {
+SerialScheduler::SerialScheduler(const Tree& tree, uint64_t threads) : SubproblemScheduler(tree), all_threads(threads) {
     
     // set up the execution order
     execution_order.reserve(tree.node_size());
@@ -542,9 +523,9 @@ bool SerialScheduler::finished() {
     return next_subproblem >= execution_order.size();
 }
 
-std::tuple<uint64_t, uint64_t, bool> SerialScheduler::next() {
+std::pair<uint64_t, bool> SerialScheduler::next() {
     // there are no concurrent tasks, so we leave the memory restraint up to the subproblem
-    return std::make_tuple(execution_order[next_subproblem], threads, false);
+    return std::make_pair(execution_order[next_subproblem], false);
 }
 
 void SerialScheduler::handle_task(const std::function<uint64_t(void)>& task) {
@@ -563,7 +544,7 @@ void SerialScheduler::mark_complete(uint64_t node_id) {
     }
 }
 
-ParallelScheduler::ParallelScheduler(const Tree& tree, uint64_t threads, size_t problem_size) : SubproblemScheduler(tree, threads), sleep_ms(std::max<uint64_t>(1, problem_size * 0.0002)), target_threads_per_task(1), threads_available(threads), tasks_executing(0), memory_executing(0), restraint_memory_executing(0) {
+ParallelScheduler::ParallelScheduler(const Tree& tree, uint64_t threads, size_t problem_size) : SubproblemScheduler(tree), threads(threads), sleep_ms(std::max<uint64_t>(1, problem_size * 0.0002)), target_threads_per_task(1), threads_available(threads), tasks_executing(0), memory_executing(0), restraint_memory_executing(0) {
     
     scheduling_info.resize(tree.node_size(), SchedulingInfo());
     max_concurrent_tasks = threads;
@@ -653,10 +634,14 @@ bool ParallelScheduler::finished() {
     return check_queue_empty();
 }
 
-std::tuple<uint64_t, uint64_t, bool> ParallelScheduler::next() {
+std::pair<uint64_t, bool> ParallelScheduler::next() {
     
     // wait until there is a thread available to execute
-    while (threads_available.load() <= 0) {
+    auto thread_available = [this]() {
+        std::lock_guard<std::mutex> lock(this->queue_mutex);
+        return this->threads_available > 0;
+    };
+    while (!thread_available()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
     }
     
@@ -664,17 +649,19 @@ std::tuple<uint64_t, uint64_t, bool> ParallelScheduler::next() {
     bool got_next = false;
     while (!got_next) {
 
+        uint64_t target_threads;
         {
             std::lock_guard<std::mutex> lock(queue_mutex);
             update_target_threads();
+            target_threads = target_threads_per_task;
         }
         
-        if (target_threads_per_task < threads) {
+        if (target_threads < threads) {
             // early phase of the scheduling when there are many small problems that use not-so-much memory
             // so we can devote threads to task parallelism
             queue_mutex.lock();
             auto next_iter = queue.begin();
-            if (next_iter->first + memory_executing.load() < memory_limit || tasks_executing.load() == 0) {
+            if (next_iter->first + memory_executing < memory_limit || tasks_executing.load() == 0) {
                 // the task fits in the memory limit (or it can never fit, but this is the best opportunity)
                 std::tie(weight, node_id) = *next_iter;
                 queue.erase(next_iter);
@@ -689,7 +676,7 @@ std::tuple<uint64_t, uint64_t, bool> ParallelScheduler::next() {
                 // wait until a task can fit in the memory limit (or we are as unconstrained as possible)
                 auto can_fit_in_memory_limit = [this]() {
                     std::lock_guard<std::mutex> lock(this->queue_mutex);
-                    auto mem_executing_now = this->memory_executing.load();
+                    auto mem_executing_now = this->memory_executing;
                     return this->queue.begin()->first < (this->memory_limit - mem_executing_now) || mem_executing_now == 0;
                 };
                 while (!can_fit_in_memory_limit()) {
@@ -711,8 +698,8 @@ std::tuple<uint64_t, uint64_t, bool> ParallelScheduler::next() {
         }
         else {
             // find the largest task we can schedule within the budget
-            int64_t memory_budget = memory_limit - memory_executing.load();
             queue_mutex.lock();
+            int64_t memory_budget = memory_limit - memory_executing;
             auto next_iter = queue.upper_bound(memory_budget);
             if (next_iter != queue.begin()) {
                 --next_iter;
@@ -733,12 +720,13 @@ std::tuple<uint64_t, uint64_t, bool> ParallelScheduler::next() {
     auto& task_info = scheduling_info[node_id];
     
     uint64_t threads_assigned;
+    bool restrain_memory;
     {
         std::lock_guard<std::mutex> lock(queue_mutex);
         
         task_info.queue_iter = queue.end();
         
-        int64_t available = std::max<int64_t>(threads_available.load(), 1);
+        int64_t available = std::max<int64_t>(threads_available, 1);
         if (tasks_executing.load() == 1 && queue.empty()) {
             // the chosen task is the only one that can run, so give it all threads, irrespective of
             // full ability to utilize them
@@ -746,26 +734,30 @@ std::tuple<uint64_t, uint64_t, bool> ParallelScheduler::next() {
         }
         else {
             // give the target threads per task, up to the task's ability to use them and thread availability
-            threads_assigned = std::min<uint64_t>(target_threads_per_task.load(), std::min<uint64_t>(task_info.max_threads, available));
+            threads_assigned = std::min<uint64_t>(target_threads_per_task, std::min<uint64_t>(task_info.max_threads, available));
         }
         thread_grants[node_id].store(threads_assigned);
         threads_available -= threads_assigned;
         memory_executing += weight;
         executing_tasks.insert(node_id);
         
+        if (!suppress_logging) {
+            logging::log(logging::Debug, "Allocated " + std::to_string(threads_assigned) + " thread(s) to subproblem at tree node " + std::to_string(node_id) + " with " + std::to_string(tasks_executing.load()) + " subproblem(s) executing, leaving " + std::to_string(threads_available) + " threads unallocated.");
+        }
+        
         // if there are leftover threads, the other executing tasks may be able to use them
         raise_thread_grants();
+        
+        // restrain memory if running this task unrestrained alongside the currently executing tasks would exceed
+        // the budget, measured in units where the budget applies to unrestrained memory use (so that a task that
+        // executes alone is restrained exactly when it is larger than the budget)
+        int64_t unrestrained_charge = unrestrained_memory_ratio * int64_t(weight);
+        restrain_memory = (restraint_memory_executing + unrestrained_charge > unrestrained_memory_ratio * memory_restraint_budget);
+        task_info.restraint_charge = restrain_memory ? int64_t(weight) : unrestrained_charge;
+        restraint_memory_executing += task_info.restraint_charge;
     }
     
-    // restrain memory if running this task unrestrained alongside the currently executing tasks would exceed
-    // the budget, measured in units where the budget applies to unrestrained memory use (so that a task that
-    // executes alone is restrained exactly when it is larger than the budget)
-    // note: tasks are only added from this thread, so the executing memory can only decrease in the meantime
-    int64_t unrestrained_charge = unrestrained_memory_ratio * int64_t(weight);
-    bool restrain_memory = (restraint_memory_executing.load() + unrestrained_charge > unrestrained_memory_ratio * memory_restraint_budget);
-    task_info.restraint_charge = restrain_memory ? int64_t(weight) : unrestrained_charge;
-    restraint_memory_executing += task_info.restraint_charge;
-    return std::make_tuple(node_id, threads_assigned, restrain_memory);
+    return std::make_pair(node_id, restrain_memory);
 }
 
 const std::atomic<uint64_t>* ParallelScheduler::thread_grant(uint64_t node_id) const {
@@ -792,8 +784,8 @@ void ParallelScheduler::update_target_threads() {
     
     // choose a safe number of threads per task that will not leave threads idle in the future
     uint64_t target = threads / max_concurrent_tasks;
-    if (target > target_threads_per_task.load()) {
-        target_threads_per_task.store(target);
+    if (target > target_threads_per_task) {
+        target_threads_per_task = target;
         if (!suppress_logging) {
             logging::log(logging::Debug, "Increased target threads per subproblem to " + std::to_string(target) + " for at most " + std::to_string(max_concurrent_tasks) + " concurrent subproblems.");
         }
@@ -802,24 +794,26 @@ void ParallelScheduler::update_target_threads() {
 
 void ParallelScheduler::raise_thread_grants() {
     
-    if (threads_available.load() <= 0) {
+    if (threads_available <= 0) {
         return;
     }
     
-    // prioritize the largest tasks, which are likely to take the longest
+    // prioritize the largest tasks, which are likely to take the longest (breaking ties by node ID,
+    // since the set's iteration order is arbitrary)
     std::vector<uint64_t> tasks(executing_tasks.begin(), executing_tasks.end());
-    std::stable_sort(tasks.begin(), tasks.end(), [&](uint64_t a, uint64_t b) {
-        return scheduling_info[a].memory > scheduling_info[b].memory;
+    std::sort(tasks.begin(), tasks.end(), [&](uint64_t a, uint64_t b) {
+        return (scheduling_info[a].memory > scheduling_info[b].memory ||
+                (scheduling_info[a].memory == scheduling_info[b].memory && a < b));
     });
     
     uint64_t num_raised = 0;
     uint64_t total_raised = 0;
     for (auto node_id : tasks) {
-        int64_t available = threads_available.load();
+        int64_t available = threads_available;
         if (available <= 0) {
             break;
         }
-        uint64_t desired = std::min<uint64_t>(target_threads_per_task.load(), scheduling_info[node_id].max_threads);
+        uint64_t desired = std::min<uint64_t>(target_threads_per_task, scheduling_info[node_id].max_threads);
         uint64_t current = thread_grants[node_id].load();
         if (current < desired) {
             uint64_t increase = std::min<uint64_t>(desired - current, available);
@@ -835,7 +829,7 @@ void ParallelScheduler::raise_thread_grants() {
     // note: if the maximum concurrency later decreases, these extra threads can exceed the new spare
     // threads, in which case a future task can begin with fewer threads than the target, but it
     // will be raised to the target as soon as threads are freed up
-    uint64_t target = target_threads_per_task.load();
+    uint64_t target = target_threads_per_task;
     int64_t spare = int64_t(threads) - int64_t(target * max_concurrent_tasks);
     for (auto node_id : tasks) {
         uint64_t current = thread_grants[node_id].load();
@@ -846,7 +840,7 @@ void ParallelScheduler::raise_thread_grants() {
     uint64_t num_extra = 0;
     uint64_t total_extra = 0;
     for (auto node_id : tasks) {
-        int64_t available = std::min<int64_t>(spare, threads_available.load());
+        int64_t available = std::min<int64_t>(spare, threads_available);
         if (available <= 0) {
             break;
         }
@@ -863,10 +857,10 @@ void ParallelScheduler::raise_thread_grants() {
     }
     
     if (num_raised != 0 && !suppress_logging) {
-        logging::log(logging::Debug, "Increased thread allocation of " + std::to_string(num_raised) + " executing subproblem(s) by a total of " + std::to_string(total_raised) + " threads, leaving " + std::to_string(threads_available.load()) + " threads unallocated.");
+        logging::log(logging::Debug, "Increased thread allocation of " + std::to_string(num_raised) + " executing subproblem(s) by a total of " + std::to_string(total_raised) + " threads, leaving " + std::to_string(threads_available) + " threads unallocated.");
     }
     if (num_extra != 0 && !suppress_logging) {
-        logging::log(logging::Debug, "Allocated " + std::to_string(total_extra) + " spare thread(s) beyond the target of " + std::to_string(target) + " to " + std::to_string(num_extra) + " executing subproblem(s), leaving " + std::to_string(threads_available.load()) + " threads unallocated.");
+        logging::log(logging::Debug, "Allocated " + std::to_string(total_extra) + " spare thread(s) beyond the target of " + std::to_string(target) + " to " + std::to_string(num_extra) + " executing subproblem(s), leaving " + std::to_string(threads_available) + " threads unallocated.");
     }
 }
 

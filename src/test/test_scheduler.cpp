@@ -77,10 +77,14 @@ bool test_parallel_scheduler(const string& newick, uint64_t threads, default_ran
 
     size_t launched = 0;
     while (!scheduler.finished()) {
-        uint64_t node_id, task_threads;
+        uint64_t node_id;
         bool restrain;
-        tie(node_id, task_threads, restrain) = scheduler.next();
+        tie(node_id, restrain) = scheduler.next();
         ++launched;
+        
+        // other tasks can finish and raise the grant after next(), but that only makes this a later baseline
+        const atomic<uint64_t>* grant = scheduler.thread_grant(node_id);
+        uint64_t task_threads = grant->load();
 
         if (task_threads == 0 || task_threads > threads || done[node_id]) {
             cerr << "error: invalid assignment of " << task_threads << " threads to node " << node_id << '\n';
@@ -102,7 +106,6 @@ bool test_parallel_scheduler(const string& newick, uint64_t threads, default_ran
         for (auto& ms : stage_ms) {
             ms = uniform_int_distribution<int>(0, 3)(gen);
         }
-        const atomic<uint64_t>* grant = scheduler.thread_grant(node_id);
         scheduler.handle_task([&, node_id, stage_ms, task_threads, grant]() {
             uint64_t prev_threads = task_threads;
             for (auto ms : stage_ms) {

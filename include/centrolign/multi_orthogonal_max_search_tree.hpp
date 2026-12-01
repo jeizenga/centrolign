@@ -12,6 +12,7 @@
 
 #include "centrolign/packed_vector.hpp"
 #include "centrolign/utility.hpp"
+#include "centrolign/memory.hpp"
 
 namespace centrolign {
 

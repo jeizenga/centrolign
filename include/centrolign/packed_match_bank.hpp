@@ -10,6 +10,7 @@
 #include "centrolign/match_finder.hpp"
 #include "centrolign/packed_vector.hpp"
 #include "centrolign/paged_vector.hpp"
+#include "centrolign/memory.hpp"
 
 namespace centrolign {
 

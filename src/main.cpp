@@ -10,6 +10,7 @@
 #include <algorithm>
 
 #include "centrolign/utility.hpp"
+#include "centrolign/memory.hpp"
 #include "centrolign/core.hpp"
 #include "centrolign/logging.hpp"
 #include "centrolign/gfa.hpp"

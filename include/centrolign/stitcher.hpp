@@ -63,7 +63,7 @@ public:
     size_t deletion_alignment_short_max_size = 4000;
     // the shortest the longer of the two graph can be
     size_t deletion_alignment_long_min_size = 2000;
-    // use ends-anchored deletion alignment instead of deletion WFA when it can be computed (experimental)
+    // use ends-anchored deletion alignment instead of deletion WFA when it can be computed
     bool use_ends_anchored_deletion = true;
     // the flanks of the long graph used by ends-anchored deletion alignment, as a multiple of the short graph's longest path
     double ends_anchored_flank_ratio = 3.0;
@@ -420,27 +420,31 @@ template<int NumPW>
 Alignment Stitcher::deletion_alignment(const SubGraphInfo& short_extraction, const SubGraphInfo& long_extraction,
                                        const AlignmentParameters<NumPW>& params) const {
     
+    Alignment aln;
+    
     if (!use_ends_anchored_deletion) {
-        return deletion_wfa_po_poa(short_extraction.subgraph, long_extraction.subgraph,
-                                   short_extraction.sources, long_extraction.sources,
-                                   short_extraction.sinks, long_extraction.sinks, params);
+        // do not attempt ends-anchored alignment
+        aln = std::move(deletion_wfa_po_poa(short_extraction.subgraph, long_extraction.subgraph,
+                                            short_extraction.sources, long_extraction.sources,
+                                            short_extraction.sinks, long_extraction.sinks, params));
+    }
+    else {
+        // attempt ends-anchored alignment
+        EndsAnchoredInfo info;
+        aln = std::move(ends_anchored_deletion_alignment(short_extraction.subgraph, long_extraction.subgraph,
+                                                            short_extraction.sources, long_extraction.sources,
+                                                            short_extraction.sinks, long_extraction.sinks, params,
+                                                            ends_anchored_flank_ratio, ends_anchored_max_cells, info));
+        
+        if (info.status != EndsAnchoredInfo::Certified && info.status != EndsAnchoredInfo::Uncertified) {
+            // we couldn't compute the alignment, so fall back to deletion WFA
+            aln = std::move(deletion_wfa_po_poa(short_extraction.subgraph, long_extraction.subgraph,
+                                                short_extraction.sources, long_extraction.sources,
+                                                short_extraction.sinks, long_extraction.sinks, params));
+        }
     }
     
-    EndsAnchoredInfo info;
-    Alignment aln = ends_anchored_deletion_alignment(short_extraction.subgraph, long_extraction.subgraph,
-                                                     short_extraction.sources, long_extraction.sources,
-                                                     short_extraction.sinks, long_extraction.sinks, params,
-                                                     ends_anchored_flank_ratio, ends_anchored_max_cells, info);
-    if (info.status == EndsAnchoredInfo::Certified || info.status == EndsAnchoredInfo::Uncertified) {
-        // like deletion WFA, an uncertified result is optimal among alignments with a single long deletion
-        // between the ends, so we use it without falling back
-        return aln;
-    }
-    
-    // we couldn't compute the alignment, so fall back to deletion WFA
-    return deletion_wfa_po_poa(short_extraction.subgraph, long_extraction.subgraph,
-                               short_extraction.sources, long_extraction.sources,
-                               short_extraction.sinks, long_extraction.sinks, params);
+    return aln;
 }
 
 template<class BGraph>

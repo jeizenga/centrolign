@@ -76,6 +76,7 @@ set(SOURCES
 	${SRC_DIR}/main.cpp
 	${SRC_DIR}/path_graph.cpp
 	${SRC_DIR}/utility.cpp
+	${SRC_DIR}/memory.cpp
 	${SRC_DIR}/determinize.cpp
 	${SRC_DIR}/anchorer.cpp
 	${SRC_DIR}/chain_merge.cpp

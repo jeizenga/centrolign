@@ -25,6 +25,7 @@
 #include "centrolign/step_index.hpp"
 #include "centrolign/score_function.hpp"
 #include "centrolign/utility.hpp"
+#include "centrolign/memory.hpp"
 #include "centrolign/alignment.hpp"
 #include "centrolign/superbubbles.hpp"
 #include "centrolign/structure_distances.hpp"

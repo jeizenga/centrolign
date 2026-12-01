@@ -14,6 +14,7 @@
 #include "centrolign/partitioner.hpp"
 #include "centrolign/score_function.hpp"
 #include "centrolign/utility.hpp"
+#include "centrolign/memory.hpp"
 #include "centrolign/bonder.hpp"
 #include "centrolign/inconsistency_identifier.hpp"
 #include "centrolign/execution.hpp"
@@ -283,7 +284,6 @@ void Core::do_execution(Execution& execution, const MFinder& match_finder, bool 
             logging::log(logging::Verbose, strm.str());
         }
         
-        uint64_t threads = progressive_step.thread_budget;
         const auto& live_threads = *progressive_step.live_thread_budget;
                 
         auto& subproblem1 = *progressive_step.child1;
@@ -299,7 +299,7 @@ void Core::do_execution(Execution& execution, const MFinder& match_finder, bool 
         bool restrain_memory = (progressive_step.restrain_memory || restrain_alone);
         
         if (logging::level >= logging::Debug) {
-            logging::log(logging::Debug, "Subproblem thread budget is " + std::to_string(threads) + ".");
+            logging::log(logging::Debug, "Subproblem is currently allocated " + std::to_string(live_threads.load()) + " thread(s).");
             logging::log(logging::Debug, std::string("Subproblem memory restraint is ") + (restrain_alone ? "enabled." : (restrain_memory ? "enabled due to concurrent subproblems." : "disabled.")));
             logging::log(logging::Debug, "In-memory graphs and alignments are occupying " + format_memory_usage(execution.memory_size()) + ".");
             logging::log(logging::Debug, "Current memory use is " + format_memory_usage(current_memory_usage()));

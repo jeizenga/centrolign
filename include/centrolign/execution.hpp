@@ -6,6 +6,7 @@
 #include <tuple>
 #include <map>
 #include <set>
+#include <unordered_set>
 #include <functional>
 #include <atomic>
 #include <thread>
@@ -41,7 +42,7 @@ struct Subproblem {
  * An instance of an alignment step in the progressive alignment
  */
 struct ProgressiveStep {
-    ProgressiveStep(Subproblem* parent, Subproblem* child1, Subproblem* child2, uint64_t thread_budget, bool restrain_memory = false) : parent(parent), child1(child1), child2(child2), thread_budget(thread_budget), restrain_memory(restrain_memory) {}
+    ProgressiveStep(Subproblem* parent, Subproblem* child1, Subproblem* child2, bool restrain_memory = false) : parent(parent), child1(child1), child2(child2), restrain_memory(restrain_memory) {}
     ProgressiveStep() noexcept = default;
     ProgressiveStep(const ProgressiveStep& other) noexcept = default;
     ProgressiveStep(ProgressiveStep&& other) noexcept = default;
@@ -53,8 +54,6 @@ struct ProgressiveStep {
     Subproblem* parent = nullptr;
     Subproblem* child1 = nullptr;
     Subproblem* child2 = nullptr;
-    // the number of threads initially allocated to the step
-    uint64_t thread_budget = 0;
     // the number of threads currently allocated to the step, which can increase while it executes
     const std::atomic<uint64_t>* live_thread_budget = nullptr;
     // use memory-efficient data structures because of the memory use of concurrently executing steps
@@ -68,12 +67,10 @@ struct ProgressiveStep {
 class SubproblemScheduler {
 protected:
     
-    SubproblemScheduler(const Tree& tree, uint64_t threads);
+    SubproblemScheduler(const Tree& tree);
     
     SubproblemScheduler() = default;
     virtual ~SubproblemScheduler() = default;
-    
-    const uint64_t threads = 1;
     
     std::vector<bool> subproblem_finished;
     
@@ -81,8 +78,9 @@ public:
     // is iteration complete
     virtual bool finished() = 0;
     
-    // the next subproblem, its thread allocation, and whether it should restrain its memory use
-    virtual std::tuple<uint64_t, uint64_t, bool> next() = 0;
+    // the next subproblem and whether it should restrain its memory use (its thread allocation is
+    // available from thread_grant)
+    virtual std::pair<uint64_t, bool> next() = 0;
     
     // launch a task and do necessary bookkeeping
     virtual void handle_task(const std::function<uint64_t(void)>& task) = 0;
@@ -244,8 +242,8 @@ public:
     // is iteration complete
     bool finished();
     
-    // the next subproblem, its thread allocation, and whether it should restrain its memory use
-    std::tuple<uint64_t, uint64_t, bool> next();
+    // the next subproblem and whether it should restrain its memory use
+    std::pair<uint64_t, bool> next();
 
     // launch a task and do necessary bookkeeping
     void handle_task(const std::function<uint64_t(void)>& task);
@@ -283,8 +281,8 @@ public:
     // is iteration complete
     bool finished();
     
-    // the next subproblem, its thread allocation, and whether it should restrain its memory use
-    std::tuple<uint64_t, uint64_t, bool> next();
+    // the next subproblem and whether it should restrain its memory use
+    std::pair<uint64_t, bool> next();
     
     // launch a task and do necessary bookkeeping, task should return subproblem ID on completion
     void handle_task(const std::function<uint64_t(void)>& task);
@@ -328,6 +326,8 @@ private:
     static constexpr double max_relative_memory = 0.8;
     // approximate ratio of the memory use of unrestrained to restrained subproblems
     static constexpr int64_t unrestrained_memory_ratio = 2;
+    // the total number of threads shared by all tasks
+    const uint64_t threads = 1;
     const uint64_t sleep_ms = 1;
     
     std::vector<SchedulingInfo> scheduling_info;
@@ -335,7 +335,7 @@ private:
     // note: kept separately from the scheduling info because atomics are not copyable
     std::vector<std::atomic<uint64_t>> thread_grants;
     // the tasks that are currently executing
-    std::set<uint64_t> executing_tasks;
+    std::unordered_set<uint64_t> executing_tasks;
     
     // queue with priority determined by memory footprint (memory -> node ID)
     std::multimap<int64_t, uint64_t> queue;
@@ -344,25 +344,26 @@ private:
     std::multiset<int64_t> frontier_min_memory;
 
     // the number of threads that can safely be given to each task, given the maximum number of tasks
-    // that can execute concurrently in the future
-    std::atomic<uint64_t> target_threads_per_task;
+    // that can execute concurrently in the future (protected by the queue mutex)
+    uint64_t target_threads_per_task;
     // the upper bound on the number of tasks that can execute concurrently in the future (protected
     // by the queue mutex)
     uint64_t max_concurrent_tasks;
     // lock for interacting with queue
     std::mutex queue_mutex;
-    // number of free threads that are not executing tasks
+    // number of free threads that are not executing tasks (protected by the queue mutex)
     // note: signed so that it is well-defined even if the threads are oversubscribed
-    std::atomic<int64_t> threads_available;
+    int64_t threads_available;
     // number of tasks currently executing
     std::atomic<uint64_t> tasks_executing;
     // the maximum units of memory that we will try to have in use at one time
     int64_t memory_limit = 0;
-    // the units of memory currently executing
-    std::atomic<int64_t> memory_executing;
+    // the units of memory currently executing (protected by the queue mutex)
+    int64_t memory_executing;
     // the units of memory currently executing, as measured for the memory restraint budget (in which
-    // restrained tasks are charged their weight and unrestrained tasks are charged the ratio times their weight)
-    std::atomic<int64_t> restraint_memory_executing;
+    // restrained tasks are charged their weight and unrestrained tasks are charged the ratio times their
+    // weight) (protected by the queue mutex)
+    int64_t restraint_memory_executing;
     
 };
 

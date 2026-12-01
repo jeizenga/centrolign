@@ -8,6 +8,7 @@
 #include <limits>
 
 #include "centrolign/utility.hpp"
+#include "centrolign/memory.hpp"
 #include "centrolign/modify_graph.hpp"
 #include "centrolign/logging.hpp"
 #include "centrolign/range_unique_query.hpp"
