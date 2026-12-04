@@ -22,6 +22,7 @@
 #include "centrolign/packed_path_merge.hpp"
 #include "centrolign/chain_merge.hpp"
 #include "centrolign/fuse.hpp"
+#include "centrolign/downsample_log.hpp"
 
 namespace centrolign {
 
@@ -184,6 +185,22 @@ Alignment Core::align(std::vector<match_set_t>& matches,
         log_memory_usage(logging::Debug);
     }
     
+    // TEMPORARY: record data for evaluating downsampling by unchained match scores
+    std::unique_ptr<DownsampleLog> downsample_log;
+    if (is_main_execution) {
+        downsample_log = DownsampleLog::open(graph1, graph2);
+    }
+    if (downsample_log) {
+        // query the matches again with a score function that is always positive, so that none are filtered out
+        ScoreFunction permissive_score_function = score_function;
+        permissive_score_function.anchor_score_function = ScoreFunction::InverseCount;
+        PathMatchFinder permissive_match_finder(permissive_score_function);
+        permissive_match_finder.max_count = path_match_finder.max_count;
+        permissive_match_finder.use_color_set_size = path_match_finder.use_color_set_size;
+        downsample_log->log_parameters(score_function, path_match_finder.max_count, anchorer.max_num_match_pairs);
+        downsample_log->log_matches(permissive_match_finder.find_matches(graph1, graph2, tableau1, tableau2, threads.load()));
+    }
+    
     // note: the thread allocation can increase while we execute, so we check it at each parallel section
     uint64_t anchoring_threads = threads.load();
     logging::log(logging::Debug, "Anchoring with " + std::to_string(anchoring_threads) + " threads.");
@@ -192,6 +209,10 @@ Alignment Core::align(std::vector<match_set_t>& matches,
     auto anchors = anchorer.anchor_chain(matches, graph1, graph2,
                                          tableau1, tableau2,
                                          xmerge1, xmerge2, anchoring_threads, restrain_memory);
+    
+    if (downsample_log) {
+        downsample_log->log_chain(anchors);
+    }
     
     if (is_main_execution) {
         // the chaining data structures have been freed, so we can return their memory
