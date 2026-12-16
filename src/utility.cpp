@@ -5,6 +5,8 @@
 #include <sstream>
 #include <fstream>
 #include <cstdio>
+#include <cstring>
+#include <cerrno>
 
 namespace centrolign {
 
@@ -156,17 +158,18 @@ istream* get_input(const string& stream_name, ifstream& openable) {
 void write_file_atomically(const string& file_name, const function<void(ostream&)>& write) {
     
     auto temp_file_name = file_name + ".tmp";
+    errno = 0;
     ofstream out(temp_file_name);
     if (!out) {
-        throw runtime_error("Failed to write to file " + temp_file_name);
+        throw runtime_error("Failed to open file " + temp_file_name + " for writing: " + strerror(errno));
     }
     write(out);
     out.close();
     if (!out) {
-        throw runtime_error("Failed to write to file " + temp_file_name);
+        throw runtime_error("Failed to write to file " + temp_file_name + ": " + strerror(errno));
     }
     if (rename(temp_file_name.c_str(), file_name.c_str()) != 0) {
-        throw runtime_error("Failed to rename file " + temp_file_name + " to " + file_name);
+        throw runtime_error("Failed to rename file " + temp_file_name + " to " + file_name + ": " + strerror(errno));
     }
 }
 

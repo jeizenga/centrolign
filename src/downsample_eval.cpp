@@ -11,6 +11,7 @@
 #include <random>
 #include <sstream>
 #include <tuple>
+#include <set>
 
 #include "centrolign/logging.hpp"
 #include "centrolign/memory.hpp"
@@ -403,6 +404,138 @@ vector<size_t> retention_curve(const vector<uint32_t>& steps, size_t num_steps) 
     return curve;
 }
 
+vector<double> parse_ratios(const string& str) {
+    vector<double> ratios;
+    for (const auto& token : tokenize(str, ',')) {
+        ratios.push_back(parse_double(token));
+    }
+    return ratios;
+}
+
+// clear the selection state so that another order can be selected
+void reset_selection(Side& side) {
+    fill(side.unlocked.begin(), side.unlocked.end(), 0);
+    fill(side.covered.begin(), side.covered.end(), 0.0f);
+    fill(side.claimed.begin(), side.claimed.end(), 0.0f);
+    fill(side.choice_step.begin(), side.choice_step.end(), never);
+    side.num_chosen = 0;
+}
+
+// an order of all of the sequences on both sides
+struct Selection {
+    string name;
+    vector<int> side;
+    vector<uint64_t> path;
+    vector<Gain> gain;
+    vector<double> score;
+    double seconds = 0.0;
+};
+
+// greedily order all of the sequences, either choosing from the side given at each step by the schedule, or,
+// if there is no schedule, from either side using the gain per marginal cost of the product budget
+Selection select_order(Side& side1, Side& side2, const vector<int>* schedule, double lambda,
+                       const vector<float>& density, const vector<uint32_t>& length, uint64_t threads) {
+    
+    auto start = chrono::steady_clock::now();
+    reset_selection(side1);
+    reset_selection(side2);
+    
+    size_t num_steps = side1.choice_step.size() + side2.choice_step.size();
+    Selection selection;
+    selection.side.resize(num_steps);
+    selection.path.resize(num_steps);
+    selection.gain.resize(num_steps);
+    selection.score.resize(num_steps);
+    ScratchPool scratch_pool;
+    for (uint32_t step = 0; step < num_steps; ++step) {
+        
+        vector<pair<int, uint64_t>> candidates;
+        for (int s = 0; s < 2; ++s) {
+            if (schedule && schedule->at(step) != s) {
+                continue;
+            }
+            const auto& side = s == 0 ? side1 : side2;
+            for (uint64_t path_id = 0; path_id < side.choice_step.size(); ++path_id) {
+                if (side.choice_step[path_id] == never) {
+                    candidates.emplace_back(s, path_id);
+                }
+            }
+        }
+        
+        vector<Gain> gains(candidates.size());
+        parallel_for(candidates.size(), threads, [&](uint64_t i) {
+            auto scratch = scratch_pool.get();
+            if (candidates[i].first == 0) {
+                gains[i] = compute_gain(side1, side2, candidates[i].second, density, length, *scratch);
+            }
+            else {
+                gains[i] = compute_gain(side2, side1, candidates[i].second, density, length, *scratch);
+            }
+            scratch_pool.put(std::move(scratch));
+        });
+        
+        size_t best = 0;
+        double best_score = -1.0;
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            double score = gains[i].own + gains[i].unlock + lambda * gains[i].potential;
+            if (!schedule) {
+                // the marginal cost is the increase in the product of the number of sequences chosen on each side
+                const auto& other = candidates[i].first == 0 ? side2 : side1;
+                score /= max<double>(1.0, other.num_chosen);
+            }
+            if (score > best_score) {
+                best = i;
+                best_score = score;
+            }
+        }
+        
+        selection.side[step] = candidates[best].first;
+        selection.path[step] = candidates[best].second;
+        selection.gain[step] = gains[best];
+        selection.score[step] = best_score;
+        auto scratch = scratch_pool.get();
+        if (selection.side[step] == 0) {
+            choose(side1, side2, selection.path[step], step, density, length, *scratch);
+        }
+        else {
+            choose(side2, side1, selection.path[step], step, density, length, *scratch);
+        }
+        scratch_pool.put(std::move(scratch));
+    }
+    selection.seconds = chrono::duration<double>(chrono::steady_clock::now() - start).count();
+    return selection;
+}
+
+// a schedule that chooses one sequence from each side and then keeps the fraction of side 1 that has been chosen
+// near ratio times the fraction of side 2, until one side is exhausted
+vector<int> ratio_schedule(size_t num_paths1, size_t num_paths2, double ratio) {
+    vector<int> schedule;
+    size_t k1 = 0, k2 = 0;
+    while (k1 < num_paths1 || k2 < num_paths2) {
+        int s;
+        if (k1 == num_paths1) {
+            s = 1;
+        }
+        else if (k2 == num_paths2 || k1 == 0) {
+            s = 0;
+        }
+        else if (k2 == 0) {
+            s = 1;
+        }
+        else {
+            s = (double(k1) * num_paths2 < ratio * double(k2) * num_paths1) ? 0 : 1;
+        }
+        schedule.push_back(s);
+        if (s == 0) {
+            ++k1;
+        }
+        else {
+            ++k2;
+        }
+    }
+    return schedule;
+}
+
 double seconds_since(const chrono::steady_clock::time_point& start) {
     return chrono::duration<double>(chrono::steady_clock::now() - start).count();
 }
@@ -419,6 +552,8 @@ void evaluate_downsampling(const BaseGraph& graph1, const BaseGraph& graph2,
     // copy the values, since later changes to the environment could invalidate the pointers
     static const string prefix = prefix_env ? prefix_env : "";
     static const double lambda = lambda_env ? parse_double(lambda_env) : 0.1;
+    static const char* ratios_env = getenv("CENTROLIGN_DOWNSAMPLE_RATIOS");
+    static const vector<double> ratios = parse_ratios(ratios_env ? ratios_env : "0.25,0.5,1,2,4");
     static atomic<uint64_t> next_id(0);
     if (prefix.empty()) {
         return;
@@ -468,72 +603,36 @@ void evaluate_downsampling(const BaseGraph& graph1, const BaseGraph& graph2,
         }
     }
 
-    // greedily order all of the sequences
-    auto select_start = chrono::steady_clock::now();
+    // greedily order all of the sequences, using the product budget and then each fixed schedule
     size_t num_steps = graph1.path_size() + graph2.path_size();
-    vector<int> chosen_side(num_steps);
-    vector<uint64_t> chosen_path(num_steps);
-    vector<Gain> chosen_gain(num_steps);
-    vector<double> chosen_score(num_steps);
-    ScratchPool scratch_pool;
-    for (uint32_t step = 0; step < num_steps; ++step) {
-
-        vector<pair<int, uint64_t>> candidates;
-        for (int s = 0; s < 2; ++s) {
-            const auto& side = s == 0 ? side1 : side2;
-            for (uint64_t path_id = 0; path_id < side.choice_step.size(); ++path_id) {
-                if (side.choice_step[path_id] == never) {
-                    candidates.emplace_back(s, path_id);
-                }
-            }
+    vector<Selection> selections;
+    selections.emplace_back(select_order(side1, side2, nullptr, lambda, density, length, threads));
+    selections.back().name = "dynamic";
+    vector<vector<uint32_t>> curves;
+    curves.emplace_back(target_steps(side1, side2, side1.choice_step, side2.choice_step, matches,
+                                     target_of1, target_of2, num_targets, threads));
+    set<vector<int>> schedules_done;
+    for (auto ratio : ratios) {
+        auto schedule = ratio_schedule(graph1.path_size(), graph2.path_size(), ratio);
+        if (!schedules_done.insert(schedule).second) {
+            // e.g. when one side has a single sequence, all of the ratios give the same schedule
+            continue;
         }
-
-        vector<Gain> gains(candidates.size());
-        parallel_for(candidates.size(), threads, [&](uint64_t i) {
-            auto scratch = scratch_pool.get();
-            if (candidates[i].first == 0) {
-                gains[i] = compute_gain(side1, side2, candidates[i].second, density, length, *scratch);
-            }
-            else {
-                gains[i] = compute_gain(side2, side1, candidates[i].second, density, length, *scratch);
-            }
-            scratch_pool.put(std::move(scratch));
-        });
-
-        // the marginal cost is the increase in the product of the number of sequences chosen on each side
-        size_t best = 0;
-        double best_score = -1.0;
-        for (size_t i = 0; i < candidates.size(); ++i) {
-            const auto& other = candidates[i].first == 0 ? side2 : side1;
-            double cost = max<double>(1.0, other.num_chosen);
-            double score = (gains[i].own + gains[i].unlock + lambda * gains[i].potential) / cost;
-            if (score > best_score) {
-                best = i;
-                best_score = score;
-            }
-        }
-
-        chosen_side[step] = candidates[best].first;
-        chosen_path[step] = candidates[best].second;
-        chosen_gain[step] = gains[best];
-        chosen_score[step] = best_score;
-        auto scratch = scratch_pool.get();
-        if (chosen_side[step] == 0) {
-            choose(side1, side2, chosen_path[step], step, density, length, *scratch);
-        }
-        else {
-            choose(side2, side1, chosen_path[step], step, density, length, *scratch);
-        }
-        scratch_pool.put(std::move(scratch));
+        selections.emplace_back(select_order(side1, side2, &schedule, lambda, density, length, threads));
+        stringstream strm;
+        strm << "ratio_" << ratio;
+        selections.back().name = strm.str();
+        curves.emplace_back(target_steps(side1, side2, side1.choice_step, side2.choice_step, matches,
+                                         target_of1, target_of2, num_targets, threads));
     }
-    double select_time = seconds_since(select_start);
-
-    // evaluate the greedy order
-    auto eval_start = chrono::steady_clock::now();
-    auto greedy_curve = retention_curve(target_steps(side1, side2, side1.choice_step, side2.choice_step, matches,
-                                                     target_of1, target_of2, num_targets, threads), num_steps);
-
-    // and random orders that choose from the same side at each step
+    vector<vector<size_t>> retained;
+    for (const auto& steps : curves) {
+        retained.emplace_back(retention_curve(steps, num_steps));
+    }
+    
+    // random orders that choose from the same side at each step as the dynamic order
+    auto random_start = chrono::steady_clock::now();
+    const auto& chosen_side = selections.front().side;
     vector<double> random_mean(num_steps, 0.0);
     vector<double> random_min(num_steps, numeric_limits<double>::max());
     mt19937 gen(17);
@@ -559,43 +658,73 @@ void evaluate_downsampling(const BaseGraph& graph1, const BaseGraph& graph2,
             random_min[step] = min<double>(random_min[step], curve[step]);
         }
     }
-    double eval_time = seconds_since(eval_start);
-
+    double random_time = seconds_since(random_start);
+    
+    vector<string> ratio_strs;
+    for (auto ratio : ratios) {
+        stringstream strm;
+        strm << ratio;
+        ratio_strs.push_back(strm.str());
+    }
     size_t num_occs1 = side1.match_occs.size(), num_occs2 = side2.match_occs.size();
-    write_file_atomically(file_name, [&](ostream& out) {
-        out << "#num_paths1\t" << graph1.path_size() << '\n';
-        out << "#num_paths2\t" << graph2.path_size() << '\n';
-        out << "#num_nodes1\t" << graph1.node_size() << '\n';
-        out << "#num_nodes2\t" << graph2.node_size() << '\n';
-        out << "#num_matches\t" << matches.size() << '\n';
-        out << "#num_occurrences1\t" << num_occs1 << '\n';
-        out << "#num_occurrences2\t" << num_occs2 << '\n';
-        out << "#num_target_pairs\t" << num_targets << '\n';
-        out << "#num_target_conflicts\t" << num_conflicts << '\n';
-        out << "#lambda\t" << lambda << '\n';
-        out << "#num_random_orders\t" << num_random_orders << '\n';
-        out << "#index_seconds\t" << index_time << '\n';
-        out << "#select_seconds\t" << select_time << '\n';
-        out << "#eval_seconds\t" << eval_time << '\n';
-        out << "step\tside\tpath_id\tpath_name\tpath_length\tchosen1\tchosen2\tbases1\tbases2\town_gain\tunlock_gain\tpotential_gain\tscore\tretained_pairs\tretained_fraction\trandom_mean_fraction\trandom_min_fraction\n";
-        size_t chosen1 = 0, chosen2 = 0, bases1 = 0, bases2 = 0;
-        double denom = max<size_t>(num_targets, 1);
-        for (size_t step = 0; step < num_steps; ++step) {
-            const auto& graph = chosen_side[step] == 0 ? graph1 : graph2;
-            size_t path_length = graph.path(chosen_path[step]).size();
-            if (chosen_side[step] == 0) {
-                ++chosen1;
-                bases1 += path_length;
+    // this is only instrumentation, so a failure to write it should not end the run
+    try {
+        write_file_atomically(file_name, [&](ostream& out) {
+            out << "#num_paths1\t" << graph1.path_size() << '\n';
+            out << "#num_paths2\t" << graph2.path_size() << '\n';
+            out << "#num_nodes1\t" << graph1.node_size() << '\n';
+            out << "#num_nodes2\t" << graph2.node_size() << '\n';
+            out << "#num_matches\t" << matches.size() << '\n';
+            out << "#num_occurrences1\t" << num_occs1 << '\n';
+            out << "#num_occurrences2\t" << num_occs2 << '\n';
+            out << "#num_target_pairs\t" << num_targets << '\n';
+            out << "#num_target_conflicts\t" << num_conflicts << '\n';
+            out << "#lambda\t" << lambda << '\n';
+            out << "#ratios\t" << join(ratio_strs, ",") << '\n';
+            out << "#num_random_orders\t" << num_random_orders << '\n';
+            out << "#index_seconds\t" << index_time << '\n';
+            for (const auto& selection : selections) {
+                out << "#select_seconds_" << selection.name << '\t' << selection.seconds << '\n';
             }
-            else {
-                ++chosen2;
-                bases2 += path_length;
+            out << "#random_seconds\t" << random_time << '\n';
+            out << "schedule\tstep\tside\tpath_id\tpath_name\tpath_length\tchosen1\tchosen2\tbases1\tbases2\town_gain\tunlock_gain\tpotential_gain\tscore\tretained_pairs\tretained_fraction\trandom_mean_fraction\trandom_min_fraction\n";
+            double denom = max<size_t>(num_targets, 1);
+            for (size_t i = 0; i < selections.size(); ++i) {
+                const auto& selection = selections[i];
+                size_t chosen1 = 0, chosen2 = 0, bases1 = 0, bases2 = 0;
+                for (size_t step = 0; step < num_steps; ++step) {
+                    const auto& graph = selection.side[step] == 0 ? graph1 : graph2;
+                    size_t path_length = graph.path(selection.path[step]).size();
+                    if (selection.side[step] == 0) {
+                        ++chosen1;
+                        bases1 += path_length;
+                    }
+                    else {
+                        ++chosen2;
+                        bases2 += path_length;
+                    }
+                    out << selection.name << '\t' << step << '\t' << selection.side[step] + 1 << '\t' << selection.path[step] << '\t' << graph.path_name(selection.path[step]) << '\t' << path_length << '\t' << chosen1 << '\t' << chosen2 << '\t' << bases1 << '\t' << bases2 << '\t' << selection.gain[step].own << '\t' << selection.gain[step].unlock << '\t' << selection.gain[step].potential << '\t' << selection.score[step] << '\t' << retained[i][step] << '\t' << retained[i][step] / denom << '\t';
+                    if (i == 0) {
+                        out << random_mean[step] / denom << '\t' << random_min[step] / denom << '\n';
+                    }
+                    else {
+                        out << "NA\tNA\n";
+                    }
+                }
             }
-            out << step << '\t' << chosen_side[step] + 1 << '\t' << chosen_path[step] << '\t' << graph.path_name(chosen_path[step]) << '\t' << path_length << '\t' << chosen1 << '\t' << chosen2 << '\t' << bases1 << '\t' << bases2 << '\t' << chosen_gain[step].own << '\t' << chosen_gain[step].unlock << '\t' << chosen_gain[step].potential << '\t' << chosen_score[step] << '\t' << greedy_curve[step] << '\t' << greedy_curve[step] / denom << '\t' << random_mean[step] / denom << '\t' << random_min[step] / denom << '\n';
-        }
-    });
+        });
+    }
+    catch (const exception& ex) {
+        logging::log(logging::Minimal, "Warning: skipping downsampling evaluation output. " + string(ex.what()));
+    }
 
-    logging::log(logging::Verbose, "Finished downsampling evaluation in " + to_string(seconds_since(start)) + " seconds (indexing " + to_string(index_time) + ", selection " + to_string(select_time) + ", evaluation " + to_string(eval_time) + ").");
+    stringstream strm;
+    strm << "Finished downsampling evaluation in " << seconds_since(start) << " seconds (indexing " << index_time;
+    for (const auto& selection : selections) {
+        strm << ", " << selection.name << " " << selection.seconds;
+    }
+    strm << ", random " << random_time << ").";
+    logging::log(logging::Verbose, strm.str());
 }
 
 }

@@ -27,9 +27,13 @@ namespace centrolign {
  *   potential:  lambda times the increase in the coverage of s's graph by all of its matches, regardless of
  *               whether they are unlocked
  * where the coverage of a node is the maximum density (positive anchor weight per base) of the matches that
- * cover it. for each prefix of the order, the evaluation reports the number of node pairs in the partitioned
- * chain that are contained in some match whose walks occur on the chosen sequences, alongside the same measure
- * for random orders that choose from the sides in the same sequence.
+ * cover it. for comparison, it also orders the sequences with fixed schedules, which choose one sequence from each
+ * side and then keep the fraction of side 1 that has been chosen near a ratio times the fraction of side 2, choosing
+ * the sequence with the highest blended gain on the scheduled side. the ratios can be set as a comma-separated list
+ * with CENTROLIGN_DOWNSAMPLE_RATIOS (default 0.25,0.5,1,2,4). for each prefix of each order, the evaluation reports
+ * the number of node pairs in the partitioned chain that are contained in some match whose walks occur on the
+ * chosen sequences, along with the same measure for random orders that choose from the sides in the same sequence
+ * as the dynamic order.
  */
 void evaluate_downsampling(const BaseGraph& graph1, const BaseGraph& graph2,
                            const std::vector<match_set_t>& matches,
