@@ -11,11 +11,14 @@
 #include <random>
 #include <sstream>
 #include <tuple>
+#include <cmath>
+#include <unordered_map>
 #include <set>
 
 #include "centrolign/logging.hpp"
 #include "centrolign/memory.hpp"
 #include "centrolign/utility.hpp"
+#include "centrolign/topological_order.hpp"
 
 namespace centrolign {
 
@@ -431,10 +434,12 @@ struct Selection {
     double seconds = 0.0;
 };
 
-// greedily order all of the sequences, either choosing from the side given at each step by the schedule, or,
-// if there is no schedule, from either side using the gain per marginal cost of the product budget
-Selection select_order(Side& side1, Side& side2, const vector<int>* schedule, double lambda,
-                       const vector<float>& density, const vector<uint32_t>& length, uint64_t threads) {
+// greedily order the sequences, either choosing from the side given at each step by the schedule, or, if there
+// is no schedule, from either side using the gain per marginal cost of the product (k1 + offset) * (k2 + offset).
+// if the budget is positive, only sequences that keep k1 * k2 within it are chosen (counting an empty side as 1)
+Selection select_order(Side& side1, Side& side2, const vector<int>* schedule, double offset, double budget,
+                       double lambda, const vector<float>& density, const vector<uint32_t>& length,
+                       uint64_t threads) {
     
     auto start = chrono::steady_clock::now();
     reset_selection(side1);
@@ -455,11 +460,23 @@ Selection select_order(Side& side1, Side& side2, const vector<int>* schedule, do
                 continue;
             }
             const auto& side = s == 0 ? side1 : side2;
+            const auto& other = s == 0 ? side2 : side1;
+            if (budget > 0.0 && double(side.num_chosen + 1) * max<size_t>(other.num_chosen, 1) > budget) {
+                continue;
+            }
             for (uint64_t path_id = 0; path_id < side.choice_step.size(); ++path_id) {
                 if (side.choice_step[path_id] == never) {
                     candidates.emplace_back(s, path_id);
                 }
             }
+        }
+        if (candidates.empty()) {
+            // we've hit the budget
+            selection.side.resize(step);
+            selection.path.resize(step);
+            selection.gain.resize(step);
+            selection.score.resize(step);
+            break;
         }
         
         vector<Gain> gains(candidates.size());
@@ -479,9 +496,9 @@ Selection select_order(Side& side1, Side& side2, const vector<int>* schedule, do
         for (size_t i = 0; i < candidates.size(); ++i) {
             double score = gains[i].own + gains[i].unlock + lambda * gains[i].potential;
             if (!schedule) {
-                // the marginal cost is the increase in the product of the number of sequences chosen on each side
+                // the marginal cost is the increase in the offset product of the number of sequences chosen
                 const auto& other = candidates[i].first == 0 ? side2 : side1;
-                score /= max<double>(1.0, other.num_chosen);
+                score /= max<double>(1.0, other.num_chosen + offset);
             }
             if (score > best_score) {
                 best = i;
@@ -536,16 +553,185 @@ vector<int> ratio_schedule(size_t num_paths1, size_t num_paths2, double ratio) {
     return schedule;
 }
 
+// gaps in pairwise alignments at least this long are compared as events
+const size_t min_event_size = 1000;
+// events match if their starts are within this distance or this fraction of their size
+const size_t min_event_window = 2000;
+const double event_window_fraction = 0.5;
+// events match if their lengths on each sequence differ by at most this fraction of their size
+const double event_size_tolerance = 0.3;
+// thresholds for the displacement between the alignments
+const vector<size_t> displacement_thresholds{0, 100, 1000, 10000, 100000};
+
+// a maximal unaligned interval between aligned positions in a pairwise alignment
+struct Event {
+    size_t start1, length1, start2, length2;
+    size_t size() const {
+        return max(length1, length2);
+    }
+};
+
+// the aligned positions of a pairwise alignment induced by an alignment between two graphs
+struct InducedAlignment {
+    vector<pair<uint32_t, uint32_t>> aligned;
+    size_t num_crossing = 0;
+};
+
+// the position of each node on a path, or never
+struct PathIndex {
+    PathIndex(const BaseGraph& graph) : graph(graph), position(graph.node_size(), never) {}
+    void set(uint64_t path_id) {
+        clear();
+        this->path_id = path_id;
+        const auto& path = graph.path(path_id);
+        for (size_t i = 0; i < path.size(); ++i) {
+            position[path[i]] = i;
+        }
+    }
+    void clear() {
+        if (path_id != -1) {
+            for (auto node_id : graph.path(path_id)) {
+                position[node_id] = never;
+            }
+        }
+    }
+    const BaseGraph& graph;
+    vector<uint32_t> position;
+    uint64_t path_id = -1;
+};
+
+InducedAlignment induce_alignment(const Alignment& alignment, const PathIndex& index1, const PathIndex& index2) {
+    InducedAlignment induced;
+    for (const auto& aligned_pair : alignment) {
+        if (aligned_pair.node_id1 == AlignedPair::gap || aligned_pair.node_id2 == AlignedPair::gap) {
+            continue;
+        }
+        uint32_t i = index1.position[aligned_pair.node_id1], j = index2.position[aligned_pair.node_id2];
+        if (i != never && j != never) {
+            induced.aligned.emplace_back(i, j);
+        }
+    }
+    sort(induced.aligned.begin(), induced.aligned.end());
+    // remove any pairs that cross the ones before them, so that the alignment is colinear
+    size_t kept = 0;
+    for (size_t k = 0; k < induced.aligned.size(); ++k) {
+        if (kept != 0 && (induced.aligned[k].second <= induced.aligned[kept - 1].second ||
+                          induced.aligned[k].first == induced.aligned[kept - 1].first)) {
+            ++induced.num_crossing;
+            continue;
+        }
+        induced.aligned[kept++] = induced.aligned[k];
+    }
+    induced.aligned.resize(kept);
+    return induced;
+}
+
+// the position on the other sequence for each position on the first (if first) or second sequence, using the
+// position of the preceding aligned base for unaligned positions
+vector<uint32_t> position_map(const InducedAlignment& induced, size_t length, bool first) {
+    vector<pair<uint32_t, uint32_t>> aligned = induced.aligned;
+    if (!first) {
+        for (auto& p : aligned) {
+            swap(p.first, p.second);
+        }
+        sort(aligned.begin(), aligned.end());
+    }
+    vector<uint32_t> mapped(length, 0);
+    size_t k = 0;
+    uint32_t prev = 0;
+    for (size_t i = 0; i < length; ++i) {
+        if (k < aligned.size() && aligned[k].first == i) {
+            prev = aligned[k].second;
+            ++k;
+        }
+        mapped[i] = prev;
+    }
+    return mapped;
+}
+
+vector<Event> find_events(const InducedAlignment& induced, size_t length1, size_t length2) {
+    vector<Event> events;
+    auto add = [&](size_t start1, size_t end1, size_t start2, size_t end2) {
+        Event event{start1, end1 - start1, start2, end2 - start2};
+        if (event.size() >= min_event_size) {
+            events.push_back(event);
+        }
+    };
+    size_t next1 = 0, next2 = 0;
+    for (const auto& p : induced.aligned) {
+        add(next1, p.first, next2, p.second);
+        next1 = p.first + 1;
+        next2 = p.second + 1;
+    }
+    add(next1, length1, next2, length2);
+    return events;
+}
+
+// returns the number of matched events and the matched size of each set, matching greedily by distance
+tuple<size_t, size_t, size_t> match_events(const vector<Event>& events1, const vector<Event>& events2) {
+    vector<tuple<size_t, size_t, size_t>> candidates;
+    for (size_t i = 0; i < events1.size(); ++i) {
+        for (size_t j = 0; j < events2.size(); ++j) {
+            const auto& e1 = events1[i];
+            const auto& e2 = events2[j];
+            size_t size = max(e1.size(), e2.size());
+            size_t window = max<size_t>(min_event_window, event_window_fraction * size);
+            size_t dist1 = e1.start1 > e2.start1 ? e1.start1 - e2.start1 : e2.start1 - e1.start1;
+            size_t dist2 = e1.start2 > e2.start2 ? e1.start2 - e2.start2 : e2.start2 - e1.start2;
+            size_t diff1 = e1.length1 > e2.length1 ? e1.length1 - e2.length1 : e2.length1 - e1.length1;
+            size_t diff2 = e1.length2 > e2.length2 ? e1.length2 - e2.length2 : e2.length2 - e1.length2;
+            if (dist1 <= window && dist2 <= window &&
+                diff1 <= event_size_tolerance * size && diff2 <= event_size_tolerance * size) {
+                candidates.emplace_back(dist1 + dist2, i, j);
+            }
+        }
+    }
+    sort(candidates.begin(), candidates.end());
+    vector<bool> used1(events1.size(), false), used2(events2.size(), false);
+    size_t num_matched = 0, matched_size1 = 0, matched_size2 = 0;
+    for (const auto& c : candidates) {
+        size_t i = get<1>(c), j = get<2>(c);
+        if (!used1[i] && !used2[j]) {
+            used1[i] = used2[j] = true;
+            ++num_matched;
+            matched_size1 += events1[i].size();
+            matched_size2 += events2[j].size();
+        }
+    }
+    return make_tuple(num_matched, matched_size1, matched_size2);
+}
+
+size_t total_size(const vector<Event>& events) {
+    size_t total = 0;
+    for (const auto& event : events) {
+        total += event.size();
+    }
+    return total;
+}
+
+// the sorted, aligned node pairs of an alignment
+vector<pair<uint64_t, uint64_t>> aligned_node_pairs(const Alignment& alignment) {
+    vector<pair<uint64_t, uint64_t>> pairs;
+    for (const auto& aligned_pair : alignment) {
+        if (aligned_pair.node_id1 != AlignedPair::gap && aligned_pair.node_id2 != AlignedPair::gap) {
+            pairs.emplace_back(aligned_pair.node_id1, aligned_pair.node_id2);
+        }
+    }
+    sort(pairs.begin(), pairs.end());
+    pairs.resize(unique(pairs.begin(), pairs.end()) - pairs.begin());
+    return pairs;
+}
+
 double seconds_since(const chrono::steady_clock::time_point& start) {
     return chrono::duration<double>(chrono::steady_clock::now() - start).count();
 }
 
 }
 
-void evaluate_downsampling(const BaseGraph& graph1, const BaseGraph& graph2,
-                           const vector<match_set_t>& matches,
-                           const vector<vector<anchor_t>>& anchor_segments,
-                           const ScoreFunction& score_function, uint64_t threads) {
+DownsampleSelection evaluate_downsampling(const BaseGraph& graph1, const BaseGraph& graph2,
+                                          const vector<match_set_t>& matches,
+                                          const vector<vector<anchor_t>>& anchor_segments,
+                                          const ScoreFunction& score_function, uint64_t threads) {
 
     static const char* prefix_env = getenv("CENTROLIGN_DOWNSAMPLE_EVAL");
     static const char* lambda_env = getenv("CENTROLIGN_DOWNSAMPLE_LAMBDA");
@@ -553,12 +739,21 @@ void evaluate_downsampling(const BaseGraph& graph1, const BaseGraph& graph2,
     static const string prefix = prefix_env ? prefix_env : "";
     static const double lambda = lambda_env ? parse_double(lambda_env) : 0.1;
     static const char* ratios_env = getenv("CENTROLIGN_DOWNSAMPLE_RATIOS");
-    static const vector<double> ratios = parse_ratios(ratios_env ? ratios_env : "0.25,0.5,1,2,4");
+    static const vector<double> ratios = parse_ratios(ratios_env ? ratios_env : "0.5,1,2");
+    static const char* budget_env = getenv("CENTROLIGN_DOWNSAMPLE_BUDGET");
+    static const double budget = budget_env ? parse_double(budget_env) : 2500.0;
+    static const char* offsets_env = getenv("CENTROLIGN_DOWNSAMPLE_OFFSETS");
+    static const vector<double> offset_multiples = parse_ratios(offsets_env ? offsets_env : "0,0.1,0.2,0.5");
+    static const char* stitch_offset_env = getenv("CENTROLIGN_DOWNSAMPLE_STITCH_OFFSET");
+    static const double stitch_offset_multiple = stitch_offset_env ? parse_double(stitch_offset_env) : 0.2;
     static atomic<uint64_t> next_id(0);
+    
+    DownsampleSelection downsample_selection;
     if (prefix.empty()) {
-        return;
+        return downsample_selection;
     }
-    string file_name = prefix + "_" + to_string(next_id++) + ".tsv";
+    string file_base = prefix + "_" + to_string(next_id++);
+    string file_name = file_base + ".tsv";
 
     logging::log(logging::Verbose, "Evaluating downsampling into " + file_name + ".");
 
@@ -603,14 +798,22 @@ void evaluate_downsampling(const BaseGraph& graph1, const BaseGraph& graph2,
         }
     }
 
-    // greedily order all of the sequences, using the product budget and then each fixed schedule
+    // greedily order all of the sequences with each offset, then with each fixed schedule, and then within the budget
     size_t num_steps = graph1.path_size() + graph2.path_size();
     vector<Selection> selections;
-    selections.emplace_back(select_order(side1, side2, nullptr, lambda, density, length, threads));
-    selections.back().name = "dynamic";
     vector<vector<uint32_t>> curves;
-    curves.emplace_back(target_steps(side1, side2, side1.choice_step, side2.choice_step, matches,
-                                     target_of1, target_of2, num_targets, threads));
+    auto add_curve = [&]() {
+        curves.emplace_back(target_steps(side1, side2, side1.choice_step, side2.choice_step, matches,
+                                         target_of1, target_of2, num_targets, threads));
+    };
+    for (auto multiple : offset_multiples.empty() ? vector<double>(1, 0.0) : offset_multiples) {
+        double offset = multiple * sqrt(budget);
+        selections.emplace_back(select_order(side1, side2, nullptr, offset, 0.0, lambda, density, length, threads));
+        stringstream strm;
+        strm << "dynamic_c" << offset;
+        selections.back().name = strm.str();
+        add_curve();
+    }
     set<vector<int>> schedules_done;
     for (auto ratio : ratios) {
         auto schedule = ratio_schedule(graph1.path_size(), graph2.path_size(), ratio);
@@ -618,19 +821,39 @@ void evaluate_downsampling(const BaseGraph& graph1, const BaseGraph& graph2,
             // e.g. when one side has a single sequence, all of the ratios give the same schedule
             continue;
         }
-        selections.emplace_back(select_order(side1, side2, &schedule, lambda, density, length, threads));
+        selections.emplace_back(select_order(side1, side2, &schedule, 0.0, 0.0, lambda, density, length, threads));
         stringstream strm;
         strm << "ratio_" << ratio;
         selections.back().name = strm.str();
-        curves.emplace_back(target_steps(side1, side2, side1.choice_step, side2.choice_step, matches,
-                                         target_of1, target_of2, num_targets, threads));
+        add_curve();
+    }
+    if (double(graph1.path_size()) * graph2.path_size() > budget) {
+        double offset = stitch_offset_multiple * sqrt(budget);
+        selections.emplace_back(select_order(side1, side2, nullptr, offset, budget, lambda, density, length, threads));
+        stringstream strm;
+        strm << "budget_c" << offset;
+        selections.back().name = strm.str();
+        add_curve();
+        
+        downsample_selection.active = true;
+        downsample_selection.file_name = file_base + "_stitched.tsv";
+        downsample_selection.budget = budget;
+        downsample_selection.offset = offset;
+        for (size_t i = 0; i < selections.back().side.size(); ++i) {
+            if (selections.back().side[i] == 0) {
+                downsample_selection.path_ids1.push_back(selections.back().path[i]);
+            }
+            else {
+                downsample_selection.path_ids2.push_back(selections.back().path[i]);
+            }
+        }
     }
     vector<vector<size_t>> retained;
     for (const auto& steps : curves) {
         retained.emplace_back(retention_curve(steps, num_steps));
     }
     
-    // random orders that choose from the same side at each step as the dynamic order
+    // random orders that choose from the same side at each step as the first dynamic order
     auto random_start = chrono::steady_clock::now();
     const auto& chosen_side = selections.front().side;
     vector<double> random_mean(num_steps, 0.0);
@@ -681,6 +904,7 @@ void evaluate_downsampling(const BaseGraph& graph1, const BaseGraph& graph2,
             out << "#num_target_conflicts\t" << num_conflicts << '\n';
             out << "#lambda\t" << lambda << '\n';
             out << "#ratios\t" << join(ratio_strs, ",") << '\n';
+            out << "#budget\t" << budget << '\n';
             out << "#num_random_orders\t" << num_random_orders << '\n';
             out << "#index_seconds\t" << index_time << '\n';
             for (const auto& selection : selections) {
@@ -692,7 +916,7 @@ void evaluate_downsampling(const BaseGraph& graph1, const BaseGraph& graph2,
             for (size_t i = 0; i < selections.size(); ++i) {
                 const auto& selection = selections[i];
                 size_t chosen1 = 0, chosen2 = 0, bases1 = 0, bases2 = 0;
-                for (size_t step = 0; step < num_steps; ++step) {
+                for (size_t step = 0; step < selection.side.size(); ++step) {
                     const auto& graph = selection.side[step] == 0 ? graph1 : graph2;
                     size_t path_length = graph.path(selection.path[step]).size();
                     if (selection.side[step] == 0) {
@@ -725,6 +949,201 @@ void evaluate_downsampling(const BaseGraph& graph1, const BaseGraph& graph2,
     }
     strm << ", random " << random_time << ").";
     logging::log(logging::Verbose, strm.str());
+    
+    return downsample_selection;
+}
+
+
+SubGraphInfo path_subgraph(const BaseGraph& graph, const vector<uint64_t>& path_ids) {
+    
+    vector<bool> on_path(graph.node_size(), false);
+    for (auto path_id : path_ids) {
+        for (auto node_id : graph.path(path_id)) {
+            on_path[node_id] = true;
+        }
+    }
+    
+    // add the nodes in topological order
+    SubGraphInfo subgraph;
+    vector<uint64_t> forward_translation(graph.node_size(), -1);
+    for (auto node_id : topological_order(graph)) {
+        if (on_path[node_id]) {
+            forward_translation[node_id] = subgraph.subgraph.add_node(graph.label(node_id));
+            subgraph.back_translation.push_back(node_id);
+        }
+    }
+    
+    for (auto path_id : path_ids) {
+        const auto& path = graph.path(path_id);
+        auto subpath_id = subgraph.subgraph.add_path(graph.path_name(path_id));
+        for (size_t i = 0; i < path.size(); ++i) {
+            auto node_id = forward_translation[path[i]];
+            if (i != 0) {
+                auto prev_id = forward_translation[path[i - 1]];
+                const auto& next = subgraph.subgraph.next(prev_id);
+                if (find(next.begin(), next.end(), node_id) == next.end()) {
+                    subgraph.subgraph.add_edge(prev_id, node_id);
+                }
+            }
+            subgraph.subgraph.extend_path(subpath_id, node_id);
+        }
+    }
+    
+    return subgraph;
+}
+
+void compare_downsampled_alignment(const DownsampleSelection& selection,
+                                   const BaseGraph& graph1, const BaseGraph& graph2,
+                                   const Alignment& full_alignment, const Alignment& downsampled_alignment,
+                                   const vector<pair<string, double>>& stats) {
+    
+    auto start = chrono::steady_clock::now();
+    
+    // the node pairs that are aligned in each
+    size_t num_full_pairs = 0, num_downsampled_pairs = 0, num_shared_pairs = 0;
+    {
+        auto full_pairs = aligned_node_pairs(full_alignment);
+        auto downsampled_pairs = aligned_node_pairs(downsampled_alignment);
+        num_full_pairs = full_pairs.size();
+        num_downsampled_pairs = downsampled_pairs.size();
+        size_t i = 0, j = 0;
+        while (i < full_pairs.size() && j < downsampled_pairs.size()) {
+            if (full_pairs[i] < downsampled_pairs[j]) {
+                ++i;
+            }
+            else if (downsampled_pairs[j] < full_pairs[i]) {
+                ++j;
+            }
+            else {
+                ++num_shared_pairs;
+                ++i;
+                ++j;
+            }
+        }
+    }
+    
+    // sample pairs of sequences, stratified by how many of them were chosen
+    vector<bool> chosen1(graph1.path_size(), false), chosen2(graph2.path_size(), false);
+    for (auto path_id : selection.path_ids1) {
+        chosen1[path_id] = true;
+    }
+    for (auto path_id : selection.path_ids2) {
+        chosen2[path_id] = true;
+    }
+    vector<vector<pair<uint64_t, uint64_t>>> strata(3);
+    for (uint64_t path_id1 = 0; path_id1 < graph1.path_size(); ++path_id1) {
+        for (uint64_t path_id2 = 0; path_id2 < graph2.path_size(); ++path_id2) {
+            strata[int(chosen1[path_id1]) + int(chosen2[path_id2])].emplace_back(path_id1, path_id2);
+        }
+    }
+    static const size_t max_pairs_per_stratum = 10;
+    mt19937 gen(29);
+    for (auto& stratum : strata) {
+        shuffle(stratum.begin(), stratum.end(), gen);
+        if (stratum.size() > max_pairs_per_stratum) {
+            stratum.resize(max_pairs_per_stratum);
+        }
+        // group by the first path so that we index each one fewer times
+        sort(stratum.begin(), stratum.end());
+    }
+    
+    PathIndex index1(graph1), index2(graph2);
+    stringstream rows;
+    for (int num_chosen = 2; num_chosen >= 0; --num_chosen) {
+        for (const auto& path_pair : strata[num_chosen]) {
+            if (index1.path_id != path_pair.first) {
+                index1.set(path_pair.first);
+            }
+            index2.set(path_pair.second);
+            size_t length1 = graph1.path(path_pair.first).size();
+            size_t length2 = graph2.path(path_pair.second).size();
+            
+            auto full = induce_alignment(full_alignment, index1, index2);
+            auto downsampled = induce_alignment(downsampled_alignment, index1, index2);
+            
+            // the shared aligned positions
+            size_t num_shared = 0;
+            {
+                size_t i = 0, j = 0;
+                while (i < full.aligned.size() && j < downsampled.aligned.size()) {
+                    if (full.aligned[i] < downsampled.aligned[j]) {
+                        ++i;
+                    }
+                    else if (downsampled.aligned[j] < full.aligned[i]) {
+                        ++j;
+                    }
+                    else {
+                        ++num_shared;
+                        ++i;
+                        ++j;
+                    }
+                }
+            }
+            size_t num_union = full.aligned.size() + downsampled.aligned.size() - num_shared;
+            
+            // the displacement of the positions that each base maps to in both directions
+            vector<size_t> within(displacement_thresholds.size(), 0);
+            double total_displacement = 0.0;
+            for (bool first : {true, false}) {
+                size_t length = first ? length1 : length2;
+                auto full_map = position_map(full, length, first);
+                auto downsampled_map = position_map(downsampled, length, first);
+                for (size_t i = 0; i < length; ++i) {
+                    size_t d = full_map[i] > downsampled_map[i] ? full_map[i] - downsampled_map[i] : downsampled_map[i] - full_map[i];
+                    total_displacement += d;
+                    for (size_t k = 0; k < displacement_thresholds.size(); ++k) {
+                        within[k] += (d <= displacement_thresholds[k]);
+                    }
+                }
+            }
+            
+            auto full_events = find_events(full, length1, length2);
+            auto downsampled_events = find_events(downsampled, length1, length2);
+            auto matched = match_events(full_events, downsampled_events);
+            
+            static const char* stratum_names[] = {"neither_chosen", "one_chosen", "both_chosen"};
+            rows << stratum_names[num_chosen] << '\t' << graph1.path_name(path_pair.first) << '\t' << graph2.path_name(path_pair.second) << '\t' << length1 << '\t' << length2 << '\t' << full.aligned.size() << '\t' << downsampled.aligned.size() << '\t' << (num_union == 0 ? 1.0 : double(num_shared) / num_union) << '\t' << total_displacement / (length1 + length2);
+            for (auto count : within) {
+                rows << '\t' << double(count) / (length1 + length2);
+            }
+            rows << '\t' << full.num_crossing << '\t' << downsampled.num_crossing << '\t' << full_events.size() << '\t' << downsampled_events.size() << '\t' << get<0>(matched) << '\t' << total_size(full_events) << '\t' << total_size(downsampled_events) << '\t' << get<1>(matched) << '\t' << get<2>(matched) << '\n';
+        }
+    }
+    index1.clear();
+    index2.clear();
+    
+    double compare_time = seconds_since(start);
+    
+    try {
+        write_file_atomically(selection.file_name, [&](ostream& out) {
+            out << "#budget\t" << selection.budget << '\n';
+            out << "#offset\t" << selection.offset << '\n';
+            out << "#num_paths1\t" << graph1.path_size() << '\n';
+            out << "#num_paths2\t" << graph2.path_size() << '\n';
+            out << "#chosen1\t" << selection.path_ids1.size() << '\n';
+            out << "#chosen2\t" << selection.path_ids2.size() << '\n';
+            for (const auto& stat : stats) {
+                out << '#' << stat.first << '\t' << stat.second << '\n';
+            }
+            out << "#full_aligned_pairs\t" << num_full_pairs << '\n';
+            out << "#downsampled_aligned_pairs\t" << num_downsampled_pairs << '\n';
+            out << "#shared_aligned_pairs\t" << num_shared_pairs << '\n';
+            out << "#aligned_pair_jaccard\t" << double(num_shared_pairs) / max<size_t>(num_full_pairs + num_downsampled_pairs - num_shared_pairs, 1) << '\n';
+            out << "#min_event_size\t" << min_event_size << '\n';
+            out << "#compare_seconds\t" << compare_time << '\n';
+            out << "stratum\tpath1\tpath2\tlength1\tlength2\tfull_aligned\tdownsampled_aligned\taligned_jaccard\tmean_displacement";
+            for (auto threshold : displacement_thresholds) {
+                out << "\tdisplacement_le_" << threshold;
+            }
+            out << "\tfull_crossing\tdownsampled_crossing\tfull_events\tdownsampled_events\tmatched_events\tfull_event_size\tdownsampled_event_size\tmatched_full_event_size\tmatched_downsampled_event_size\n";
+            out << rows.str();
+        });
+    }
+    catch (const exception& ex) {
+        logging::log(logging::Minimal, "Warning: skipping downsampled alignment comparison output. " + string(ex.what()));
+    }
+    
+    logging::log(logging::Verbose, "Compared downsampled alignment in " + to_string(compare_time) + " seconds.");
 }
 
 }

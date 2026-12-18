@@ -5,6 +5,7 @@
 #include <string>
 #include <memory>
 #include <cmath>
+#include <chrono>
 
 #include "centrolign/anchorer.hpp"
 #include "centrolign/stitcher.hpp"
@@ -123,6 +124,14 @@ protected:
                     XMerge& xmerge1, XMerge& xmerge2, const std::atomic<uint64_t>& threads,
                     bool restrain_memory, bool is_main_execution) const;
     
+    // TEMPORARY: align the sequences chosen by downsampling and compare the result to the full alignment
+    template<class XMerge>
+    void evaluate_downsampled_alignment(const DownsampleSelection& selection,
+                                        const BaseGraph& graph1, const BaseGraph& graph2,
+                                        const SentinelTableau& tableau1, const SentinelTableau& tableau2,
+                                        XMerge& xmerge1, XMerge& xmerge2, const Alignment& full_alignment,
+                                        uint64_t threads, bool restrain_memory) const;
+    
     // the approximate memory use of chaining between graphs with these numbers of sequences, in the
     // same units as the memory restraint size
     double chaining_memory_units(size_t num_paths1, size_t num_paths2) const;
@@ -240,9 +249,11 @@ Alignment Core::align(std::vector<match_set_t>& matches,
                                                          xmerge1, xmerge2,
                                                          !is_main_execution); // assume significant boundaries for fill-in problems
     
+    DownsampleSelection downsample_selection;
     if (is_main_execution) {
         // TEMPORARY: evaluate downsampling against the chain from the full set of sequences
-        evaluate_downsampling(graph1, graph2, matches, anchor_segments, score_function, threads.load());
+        downsample_selection = evaluate_downsampling(graph1, graph2, matches, anchor_segments, score_function,
+                                                     threads.load());
     }
     
     log_memory_usage(logging::Debug);
@@ -258,7 +269,81 @@ Alignment Core::align(std::vector<match_set_t>& matches,
                                           tableau1, tableau2,
                                           xmerge1, xmerge2, threads.load());
     
+    if (downsample_selection.active) {
+        evaluate_downsampled_alignment(downsample_selection, graph1, graph2, tableau1, tableau2, xmerge1, xmerge2,
+                                       alignment, threads.load(), restrain_memory);
+    }
+    
     return alignment;
+}
+
+template<class XMerge>
+void Core::evaluate_downsampled_alignment(const DownsampleSelection& selection,
+                                          const BaseGraph& graph1, const BaseGraph& graph2,
+                                          const SentinelTableau& tableau1, const SentinelTableau& tableau2,
+                                          XMerge& xmerge1, XMerge& xmerge2, const Alignment& full_alignment,
+                                          uint64_t threads, bool restrain_memory) const {
+    
+    logging::log(logging::Verbose, "Aligning " + std::to_string(selection.path_ids1.size()) + " and " + std::to_string(selection.path_ids2.size()) + " downsampled sequences for evaluation.");
+    
+    std::vector<std::pair<std::string, double>> stats;
+    auto lap_start = std::chrono::steady_clock::now();
+    auto lap = [&](const std::string& name) {
+        auto now = std::chrono::steady_clock::now();
+        stats.emplace_back(name, std::chrono::duration<double>(now - lap_start).count());
+        lap_start = now;
+    };
+    
+    // match and chain on the graphs of only the chosen sequences
+    auto subgraph1 = path_subgraph(graph1, selection.path_ids1);
+    auto subgraph2 = path_subgraph(graph2, selection.path_ids2);
+    auto subtableau1 = add_sentinels(subgraph1.subgraph, tableau1.src_sentinel, tableau1.snk_sentinel);
+    auto subtableau2 = add_sentinels(subgraph2.subgraph, tableau2.src_sentinel, tableau2.snk_sentinel);
+    stats.emplace_back("subgraph_nodes1", subgraph1.back_translation.size());
+    stats.emplace_back("subgraph_nodes2", subgraph2.back_translation.size());
+    lap("subgraph_seconds");
+    
+    auto matches = path_match_finder.find_matches(subgraph1.subgraph, subgraph2.subgraph,
+                                                  subtableau1, subtableau2, threads);
+    stats.emplace_back("num_matches", matches.size());
+    lap("match_seconds");
+    
+    std::vector<anchor_t> anchors;
+    {
+        PathMerge<uint64_t, uint16_t> merge1(subgraph1.subgraph, subtableau1, threads);
+        PathMerge<uint64_t, uint16_t> merge2(subgraph2.subgraph, subtableau2, threads);
+        anchors = anchorer.anchor_chain(matches, subgraph1.subgraph, subgraph2.subgraph,
+                                        subtableau1, subtableau2, merge1, merge2, threads, restrain_memory);
+    }
+    std::vector<match_set_t>().swap(matches);
+    stats.emplace_back("num_anchors", anchors.size());
+    lap("chain_seconds");
+    
+    // translate the chain into the full graphs, and then partition and stitch there
+    for (auto& anchor : anchors) {
+        for (auto& node_id : anchor.walk1) {
+            node_id = subgraph1.back_translation[node_id];
+        }
+        for (auto& node_id : anchor.walk2) {
+            node_id = subgraph2.back_translation[node_id];
+        }
+    }
+    auto anchor_segments = partitioner.partition_anchors(anchors, graph1, graph2, tableau1, tableau2,
+                                                         xmerge1, xmerge2, false);
+    stats.emplace_back("num_segments", anchor_segments.size());
+    size_t num_partitioned_anchors = 0;
+    for (auto& anchor_segment : anchor_segments) {
+        num_partitioned_anchors += anchor_segment.size();
+        stitcher.despecify_indel_breakpoints(anchor_segment);
+    }
+    stats.emplace_back("num_partitioned_anchors", num_partitioned_anchors);
+    lap("partition_seconds");
+    
+    Alignment downsampled_alignment = stitcher.stitch(anchor_segments, graph1, graph2, tableau1, tableau2,
+                                                      xmerge1, xmerge2, threads);
+    lap("stitch_seconds");
+    
+    compare_downsampled_alignment(selection, graph1, graph2, full_alignment, downsampled_alignment, stats);
 }
 
 template<class MFinder>
