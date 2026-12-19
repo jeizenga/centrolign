@@ -320,14 +320,33 @@ void Core::evaluate_downsampled_alignment(const DownsampleSelection& selection,
     lap("chain_seconds");
     
     // translate the chain into the full graphs, and then partition and stitch there
-    for (auto& anchor : anchors) {
-        for (auto& node_id : anchor.walk1) {
-            node_id = subgraph1.back_translation[node_id];
-        }
-        for (auto& node_id : anchor.walk2) {
-            node_id = subgraph2.back_translation[node_id];
+    for (size_t i = 0; i < anchors.size(); ++i) {
+        auto& anchor = anchors[i];
+        for (auto walk_and_subgraph : {std::make_pair(&anchor.walk1, &subgraph1), std::make_pair(&anchor.walk2, &subgraph2)}) {
+            if (walk_and_subgraph.first->empty()) {
+                logging::log(logging::Minimal, "Skipping downsampled alignment comparison: anchor " + std::to_string(i) + " of " + std::to_string(anchors.size()) + " has an empty walk.");
+                return;
+            }
+            for (auto& node_id : *walk_and_subgraph.first) {
+                if (node_id >= walk_and_subgraph.second->back_translation.size()) {
+                    logging::log(logging::Minimal, "Skipping downsampled alignment comparison: anchor " + std::to_string(i) + " of " + std::to_string(anchors.size()) + " contains node " + std::to_string(node_id) + ", but the subgraph only has " + std::to_string(walk_and_subgraph.second->back_translation.size()) + " non-sentinel nodes.");
+                    return;
+                }
+                node_id = walk_and_subgraph.second->back_translation[node_id];
+            }
         }
     }
+    // the chain should still be colinear in the full graphs
+    for (size_t i = 1; i < anchors.size(); ++i) {
+        const auto& prev = anchors[i - 1];
+        const auto& anchor = anchors[i];
+        if (!xmerge1.reachable(prev.walk1.back(), anchor.walk1.front()) ||
+            !xmerge2.reachable(prev.walk2.back(), anchor.walk2.front())) {
+            logging::log(logging::Minimal, "Skipping downsampled alignment comparison: anchors " + std::to_string(i - 1) + " and " + std::to_string(i) + " of " + std::to_string(anchors.size()) + " are not colinear in the full graphs (" + std::to_string(prev.walk1.back()) + " -> " + std::to_string(anchor.walk1.front()) + ", " + std::to_string(prev.walk2.back()) + " -> " + std::to_string(anchor.walk2.front()) + ").");
+            return;
+        }
+    }
+    logging::log(logging::Debug, "Translated and validated " + std::to_string(anchors.size()) + " downsampled anchors.");
     auto anchor_segments = partitioner.partition_anchors(anchors, graph1, graph2, tableau1, tableau2,
                                                          xmerge1, xmerge2, false);
     stats.emplace_back("num_segments", anchor_segments.size());
